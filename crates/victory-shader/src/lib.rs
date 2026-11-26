@@ -38,7 +38,10 @@ pub mod structure;
 /// ones; f16 inline constants in whole-wave sections; the POPS collision
 /// id seeds wave id 1 (VIctory-NVIDIA 532127a, b8a10fc, 6bb83a7, c8c8913,
 /// a265798, 4368743). `VICTORY_QUAD_GUARD=1` has a cache key of its own.
-pub const TRANSLATOR_VERSION: u32 = 5;
+///
+/// 6: preserve killed lanes as helpers in live quads, with a retry for
+/// shaders that need the previous constant-mask behavior (7900XTX PR #354).
+pub const TRANSLATOR_VERSION: u32 = 6;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
