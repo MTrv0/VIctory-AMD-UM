@@ -945,6 +945,43 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     }
 }
 
+/// Gives back a whole list's dynamic slot allocations under a single
+/// `SHADER_HEAPS` read lock and one `HostHeap::next` lock per heap.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: &[(usize, u64, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let first_heap = items[0].0;
+    if items.iter().all(|&(h, _, _, _)| h == first_heap) {
+        if heaps.iter().any(|&(_, _, h)| h == first_heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
+        {
+            let mut ranges = [(0u64, 0u32, 0u32); 64];
+            let mut idx = 0;
+            while idx < items.len() {
+                let take = (items.len() - idx).min(ranges.len());
+                for (dst, &(_, id, first, n)) in ranges[..take].iter_mut().zip(&items[idx..idx + take]) {
+                    *dst = (id, first, n);
+                }
+                host.release_batch(&ranges[..take]);
+                idx += take;
+            }
+        }
+        return;
+    }
+    for &(heap, id, first, n) in items {
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release(id, first, n);
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

@@ -3288,6 +3288,17 @@ fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
 static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
     std::sync::Mutex::new(crate::host::RamBand::Calm);
 
+/// Optional override (`VICTORY_WINDOW_IDLE_MS`) for how long an unreferenced
+/// loose window copy is kept in host/shared memory before being freed.
+fn window_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3305,7 +3316,10 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
-    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut idle_ms = crate::texture::idle_ms(
+        window_idle_ms(),
+        crate::host::ram_idle_ms(crate::host::available_physical_ram()),
+    );
     let mut keep = u64::MAX;
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
@@ -3313,16 +3327,26 @@ pub(crate) fn let_go_idle() {
         let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
         *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
         match *band {
-            crate::host::RamBand::Calm => {}
+            crate::host::RamBand::Calm => {
+                // Honour explicit VICTORY_WINDOW_BUDGET_MB as a soft ceiling even in Calm.
+                keep = bytes;
+            }
             crate::host::RamBand::Watch => {
-                idle_ms = idle_ms.min(10_000);
+                idle_ms = idle_ms.min(5_000);
                 keep = bytes;
             }
             crate::host::RamBand::High => {
-                idle_ms = idle_ms.min(2_000);
+                idle_ms = idle_ms.min(1_500);
                 keep = bytes / 2;
             }
         }
+    }
+    if let Some([_, _, shared_budget, shared_used]) = host().and_then(|h| h.video_memory())
+        && shared_budget > 0
+        && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 65
+    {
+        idle_ms = idle_ms.min(1_500);
+        keep = keep.min(budget.unwrap_or(512 << 20));
     }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out

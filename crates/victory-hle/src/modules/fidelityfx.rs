@@ -239,7 +239,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
-    #[cfg(feature = "diagnostics")]
+    #[cfg(windows)]
     if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
         && matches!(mode.as_str(), "1" | "4")
     {
@@ -651,8 +651,6 @@ fn record_dispatch(
     output_size: [u32; 2],
 ) -> u32 {
     let output = dispatch.resources[6].resource.cast::<Object>();
-    // Depth and motion as the title names them, for frame generation.
-    #[cfg(feature = "diagnostics")]
     let title = *dispatch;
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
@@ -719,7 +717,6 @@ fn record_dispatch(
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
-        #[cfg(feature = "diagnostics")]
         list.frame_generation_inputs(
             title.resources[1].resource.cast::<Object>().cast_const(),
             title.resources[2].resource.cast::<Object>().cast_const(),
@@ -739,7 +736,6 @@ fn record_dispatch(
 /// `ffxDispatchDescUpscale` after the output size: sharpening, sharpness,
 /// frame time, pre-exposure, reset, camera, flags) and its context's
 /// creation `flags`.
-#[cfg(feature = "diagnostics")]
 fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
     let f = |i: usize| f32::from_bits(d.settings[i]);
     victory_gpu::external::FrameInputs {

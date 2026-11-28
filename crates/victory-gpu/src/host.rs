@@ -587,17 +587,46 @@ pub(crate) fn retire<T: 'static>(object: T) {
     retired().push_back((started, Retired::Any(Box::new(object))));
 }
 
-/// [`retire`] for a resource.
+/// [`retire`] for a resource, batched per thread to avoid taking the `RETIRED`
+/// shard lock on every dynamic descriptor slot.
+const RETIRE_TLS_BATCH: usize = 64;
+
+thread_local! {
+    static RETIRE_TLS: std::cell::RefCell<Vec<ID3D12Resource>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn flush_retired_tls() {
+    RETIRE_TLS.with(|tls| {
+        let mut buf = tls.borrow_mut();
+        if buf.is_empty() {
+            return;
+        }
+        let n = buf.len() as u64;
+        let queued = crate::queue::queued();
+        let started = STARTED.load(Ordering::Acquire) + queued;
+        if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+            RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+            buf.clear();
+            return;
+        }
+        RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+        let mut r = retired();
+        r.reserve(buf.len());
+        for obj in buf.drain(..) {
+            r.push_back((started, Retired::Resource(obj)));
+        }
+    });
+}
+
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
+    let flush = RETIRE_TLS.with(|tls| {
+        let mut buf = tls.borrow_mut();
+        buf.push(object);
+        buf.len() >= RETIRE_TLS_BATCH
+    });
+    if flush || crate::residency::pressured() {
+        flush_retired_tls();
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -618,6 +647,7 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    flush_retired_tls();
     let finished = finished.saturating_sub(bury_lag());
     for part in &RETIRED {
         let done: Vec<(u64, Retired)> = {
@@ -6887,7 +6917,6 @@ impl HostList {
 
     /// As [`HostList::settle`], returning the barrier to record instead of
     /// recording it (frame generation batches its own).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn move_texture(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -10014,13 +10043,49 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
+
+fn framegen_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_AHEAD").is_some_and(|v| v == "1"))
+}
+
+fn allow_tearing_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALLOW_TEARING").is_some_and(|v| v == "1"))
+}
+
+fn vsync_asked() -> Option<bool> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_VSYNC").ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    })
+}
+
+fn tearing_supported(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory5) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut supported: u32 = 0;
+    // SAFETY: valid pointer and byte size for DXGI_FEATURE_PRESENT_ALLOW_TEARING.
+    let ok = unsafe {
+        factory5.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut supported).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    ok.is_ok() && supported != 0
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    tearing: bool,
     copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -10033,7 +10098,6 @@ struct Presenter {
     panel: panel::Panel,
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`).
-    #[cfg(feature = "diagnostics")]
     framegen: Option<crate::framegen::Presentation>,
 }
 
@@ -10432,10 +10496,7 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // Frames the frame generation proxy showed, generated ones too.
         static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        #[cfg(feature = "diagnostics")]
         let shown_now = crate::framegen::shown_total();
-        #[cfg(not(feature = "diagnostics"))]
-        let shown_now = 0u64;
         let shown = shown_now.saturating_sub(SHOWN.swap(shown_now, Ordering::Relaxed)) as f64;
         let text = if shown > 0.0 {
             let shown_fps = shown / (ms * frames / 1000.0);
@@ -10552,16 +10613,20 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.disable(&p.swap_chain);
             }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            let flags = if p.tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, flags)
             };
             match resized {
                 Ok(()) => {
@@ -10608,13 +10673,11 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            // Frame generation presents through its proxy from the one list
-            // upstream runs it with, not one sent ahead (in a sent-ahead list
-            // it crashed a run freeing objects), except under Wine where the
-            // one list's wait for all in the air cost more
-            // (`VICTORY_FG_SENT_AHEAD`).
             #[cfg(feature = "diagnostics")]
-            let read_now = read_now || (p.framegen.is_some() && !framegen_sent_ahead());
+            let fg_ahead = framegen_ahead() || framegen_sent_ahead();
+            #[cfg(not(feature = "diagnostics"))]
+            let fg_ahead = framegen_ahead();
+            let read_now = read_now || (p.framegen.is_some() && !fg_ahead);
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -10738,7 +10801,6 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             // Frame generation's HUD-less colour: the frame before the panel.
-            #[cfg(feature = "diagnostics")]
             if let Some(fg) = &mut p.framegen {
                 fg.keep_hudless(&self.device, copy, &back, [width, height]);
             }
@@ -10763,15 +10825,12 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
-            // Frame generation reads the last submitted upscale's depth and
-            // motion in this list, before the present inserts its frames.
-            #[cfg(feature = "diagnostics")]
+            // Frame generation reads the last submitted upscale's depth, motion,
+            // pure pre-UI 3D colour, and crisp UI layer before Present inserts frames.
             let generated = match &mut p.framegen {
                 Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
                 None => false,
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let generated = false;
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10797,13 +10856,21 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            // The proxy paces generated frames against the display.
-            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
-            #[cfg(feature = "diagnostics")]
+            let vsync = vsync_asked().unwrap_or_else(|| generated && !p.tearing);
+            let mut status = if p.tearing && !vsync {
+                p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING)
+            } else {
+                p.swap_chain.Present(u32::from(vsync), DXGI_PRESENT(0))
+            };
+            const DXGI_ERROR_INVALID_CALL_CODE: i32 = 0x887A_0001u32 as i32;
+            if p.tearing && !vsync && status.0 == DXGI_ERROR_INVALID_CALL_CODE {
+                tracing::warn!("swap chain refused DXGI_PRESENT_ALLOW_TEARING; falling back to Present(0, 0)");
+                p.tearing = false;
+                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             if let Some(fg) = &mut p.framegen {
                 fg.count_shown(&p.swap_chain);
             }
-            #[cfg(feature = "diagnostics")]
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {
                     fg.presented(&p.swap_chain, frame);
@@ -10840,7 +10907,8 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut tearing = allow_tearing_asked() && tearing_supported(&factory);
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -10851,13 +10919,29 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
-            #[cfg(feature = "diagnostics")]
-            let (swap_chain, framegen) = match crate::framegen::enabled()
-                .then(|| crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc))
-                .flatten()
-            {
+            let fg_try = crate::framegen::enabled()
+                .then(|| {
+                    crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc)
+                        .or_else(|| {
+                            if tearing {
+                                tracing::warn!("FidelityFX proxy swap chain refused ALLOW_TEARING; retrying without tearing");
+                                tearing = false;
+                                desc.Flags = 0;
+                                crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc)
+                            } else {
+                                None
+                            }
+                        })
+                })
+                .flatten();
+            let (swap_chain, framegen) = match fg_try {
                 Some((swap_chain, fg)) => (swap_chain, Some(fg)),
                 None => (
                     factory
@@ -10866,26 +10950,22 @@ impl Host {
                     None,
                 ),
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, buffers = BUFFERS, tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
                 width,
                 height,
                 format,
+                tearing,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
-                #[cfg(feature = "diagnostics")]
                 framegen,
             })
         }

@@ -463,6 +463,9 @@ struct Section {
     committed: Box<[std::sync::atomic::AtomicU64]>,
     /// Made with `SEC_COMMIT`: every page is committed from the start.
     whole: bool,
+    /// Optional delete-on-close NVMe backing file (`VICTORY_FILE_PHYSICAL=1`),
+    /// eliminating ~5+ GiB of Windows pagefile commit and anonymous RAM.
+    backing: Option<std::fs::File>,
 }
 
 impl Section {
@@ -502,7 +505,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !self.whole && !commit(base + page * PAGE, run * PAGE) {
+            if !self.whole && self.backing.is_none() && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             let mut new = 0;
@@ -534,7 +537,7 @@ impl Section {
         if self.whole || lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if self.backing.is_none() && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         let mut new = 0;
@@ -791,11 +794,105 @@ fn sections_of(n: usize, chunk: usize, in_place: bool) -> Option<Vec<Arc<Section
     Some(sections)
 }
 
+/// Whether non-in-place physical sections are backed by temporary delete-on-close
+/// files on NVMe (`VICTORY_FILE_PHYSICAL=1`) instead of anonymous pagefile commit.
+fn file_physical_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_FILE_PHYSICAL").is_ok_and(|v| v.trim() == "1")
+    });
+    *ON && !on_wine()
+}
+
+/// Directory for `VICTORY_FILE_PHYSICAL` backing files: prefers explicit
+/// `VICTORY_FILE_PHYSICAL_DIR`, then `VICTORY_CACHE_DIR/physical` (keeps all
+/// files on the game/cache NVMe drive rather than `C:`).
+fn file_physical_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    std::env::var_os("VICTORY_FILE_PHYSICAL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("VICTORY_CACHE_DIR").map(|d| PathBuf::from(d).join("physical")))
+        .or_else(|| std::env::var_os("TEMP").map(|d| PathBuf::from(d).join("victory-physical")))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("victory-physical"))
+}
+
+#[cfg(windows)]
+fn create_file_backed_mapping(size: usize) -> Option<(HANDLE, std::fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = file_physical_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("victory-physical-{}-{n}.bin", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(0x0400_0000 /* FILE_FLAG_DELETE_ON_CLOSE */)
+        .share_mode(0x0000_0004 /* FILE_SHARE_DELETE */)
+        .open(&path)
+        .ok()?;
+    if file.set_len(size as u64).is_err() {
+        return None;
+    }
+    // SAFETY: `file` stays open inside `Section::backing` for the section's lifetime.
+    let handle = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle() as HANDLE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    if n == 0 {
+        tracing::info!(
+            dir = %dir.display(),
+            section_mb = size >> 20,
+            "VICTORY_FILE_PHYSICAL=1: backing physical sections with NVMe delete-on-close files"
+        );
+    }
+    Some((handle, file))
+}
+
 /// A section of `pages` pages, committed whole if it is to be used
 /// `in_place`, told to the GPU side; `None` (and the host's error) if the
 /// host gives none.
 fn section_of(pages: usize, in_place: bool) -> Option<Section> {
+    static PORT_RESERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let size = pages * PAGE;
+    // Keep one >= 185 MiB section pagefile-backed when VICTORY_PORT_CONSTANTS=1
+    // so `arrange` + D3D12 `OpenExistingHeapFromFileMapping` can still map the
+    // 32-bit graphics heap in place; place all remaining physical sections on
+    // delete-on-close NVMe files when VICTORY_FILE_PHYSICAL=1.
+    let reserve_for_port = !in_place
+        && port_on()
+        && size >= 185 * MIB
+        && !PORT_RESERVED.swap(true, Ordering::Relaxed);
+    #[cfg(windows)]
+    if !in_place && !reserve_for_port && file_physical_enabled() {
+        if let Some((handle, file)) = create_file_backed_mapping(size) {
+            victory_gpu::title_memory_section(handle as usize, size as u64, false);
+            return Some(Section {
+                handle,
+                pages,
+                window: std::sync::OnceLock::new(),
+                committed: (0..pages.div_ceil(64))
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect(),
+                whole: false,
+                backing: Some(file),
+            });
+        }
+        tracing::warn!(
+            mb = size >> 20,
+            "VICTORY_FILE_PHYSICAL=1: file-backed section failed; falling back to pagefile"
+        );
+    }
     let make = |kind: u32| {
         // SAFETY: plain section creation.
         unsafe {
@@ -833,6 +930,7 @@ fn section_of(pages: usize, in_place: bool) -> Option<Section> {
         committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         // Under Wine `commit` answers for itself.
         whole: whole && !on_wine(),
+        backing: None,
     };
     tally::SECTIONS.fetch_add(1, Ordering::Relaxed);
     tally::SECTION_COMMITTED.fetch_add(section.committed_bytes(), Ordering::Relaxed);
@@ -969,7 +1067,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !slice.section.whole && !commit(at.Value as usize, len) {
+        if !slice.section.whole && slice.section.backing.is_none() && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
