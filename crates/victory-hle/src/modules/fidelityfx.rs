@@ -236,6 +236,15 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    #[cfg(windows)]
+    if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+        && matches!(mode.as_str(), "1" | "4")
+    {
+        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+            Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
+            Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
+        }
+    }
     Ok(())
 }
 
@@ -639,6 +648,10 @@ fn record_dispatch(
     output_size: [u32; 2],
 ) -> u32 {
     let output = dispatch.resources[6].resource.cast::<Object>();
+    let title_depth = dispatch.resources[1].resource.cast::<Object>().cast_const();
+    let title_motion = dispatch.resources[2].resource.cast::<Object>().cast_const();
+    let depth_desc = dispatch.resources[1].description;
+    let motion_desc = dispatch.resources[2].description;
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
@@ -699,6 +712,22 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        #[cfg(windows)]
+        {
+            let f = |i: usize| f32::from_bits(dispatch.settings[i]);
+            let frame = victory_gpu::external::FrameInputs {
+                render: dispatch.render_size,
+                jitter: dispatch.jitter,
+                motion_scale: dispatch.motion_scale,
+                frame_time_ms: f(2),
+                reset: dispatch.settings[4] & 0xff != 0,
+                camera: [f(5), f(6), f(7), f(8)],
+                flags: ctx.creation.description.flags,
+                depth_desc,
+                motion_desc,
+            };
+            list.frame_generation_inputs(title_depth, title_motion, frame);
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,

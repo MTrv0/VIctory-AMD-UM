@@ -669,6 +669,9 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Thread-local bump slab `(title_heap, host_id, next_slot, remaining)`
+    /// avoiding per-table `HostHeap::next` lock + bitmap search.
+    dynamic_slab: Option<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -685,13 +688,45 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+        self.dynamic_slab = None;
+        if !self.dynamic.is_empty() {
+            crate::descriptor::release_dynamic_batch(&self.dynamic);
         }
     }
 }
 
 impl State {
+    const DYNAMIC_SLAB: u32 = 128;
+
+    fn alloc_dynamic(
+        &mut self,
+        heap_ptr: usize,
+        host: &crate::descriptor::host::HostHeap,
+        n: u32,
+    ) -> Option<u32> {
+        let host_id = host.id();
+        if let Some((slab_heap, slab_id, next, rem)) = &mut self.dynamic_slab
+            && *slab_heap == heap_ptr
+            && *slab_id == host_id
+            && *rem >= n
+        {
+            let first = *next;
+            *next += n;
+            *rem -= n;
+            return Some(first);
+        }
+        if n <= Self::DYNAMIC_SLAB
+            && let Some(base) = host.dynamic(Self::DYNAMIC_SLAB)
+        {
+            self.dynamic.push((heap_ptr, host_id, base, Self::DYNAMIC_SLAB));
+            self.dynamic_slab = Some((heap_ptr, host_id, base + n, Self::DYNAMIC_SLAB - n));
+            return Some(base);
+        }
+        let first = host.dynamic(n)?;
+        self.dynamic.push((heap_ptr, host_id, first, n));
+        Some(first)
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -707,8 +742,10 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+        self.dynamic_slab = None;
+        if !self.dynamic.is_empty() {
+            crate::descriptor::release_dynamic_batch(&self.dynamic);
+            self.dynamic.clear();
         }
         self.fresh_tables.clear();
         self.recording = 0;
@@ -2131,13 +2168,14 @@ impl State {
             }
             Some(s)
         };
+        let pipeline_id = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             match writes {
                 RootWrites::Yes => {
                     #[cfg(feature = "diagnostics")]
-                    crate::host::wide_write(a, len, self.pipeline);
+                    crate::host::wide_write(a, len, pipeline_id);
                     s.gpu_writes(list, a, len);
                 }
                 RootWrites::NotThisView => {
@@ -2183,10 +2221,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2254,10 +2291,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4610,15 +4646,14 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n) else {
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let Some(first) = self.alloc_dynamic(heap_ptr, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -4808,6 +4843,92 @@ impl State {
         out
     }
 
+    fn record_framegen_camera(&self, list: &HostList, pipeline: &HostPipeline) {
+        if !crate::framegen::ml_enabled() {
+            return;
+        }
+        // The confirmed 1.0.2.1 velocity pass, identified by both shaders.
+        if !pipeline.stages.iter().any(|s| s.shader.hash == "4adcfeaa24ae6450")
+            || !pipeline.stages.iter().any(|s| s.shader.hash == "9ab96b7a002d6ac8")
+        {
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(false).get(1) else { return };
+        let Some(handle) = table.checked_add(8 * 4) else { return };
+        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
+        let Some(viewport) = self.viewports.first() else { return };
+        crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
+    }
+
+    /// Frame generation: at a full-screen draw that lays the UI layer over
+    /// the finished 3D frame (`HostPipeline::over`), captures the pure 3D
+    /// target before UI composition (`framegen::keep_before_ui`).
+    fn keep_frame_before_ui(&self, list: &HostList) {
+        const COPY_SOURCE: u32 = 0x800;
+        if !crate::framegen::enabled() || self.targets.len() != 1 {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if !p.over {
+            return;
+        }
+        let target = self.targets[0] as This;
+        let (Some(host), Some(texture)) = (
+            crate::host::host(),
+            crate::resource::host_resource(target).cloned(),
+        ) else {
+            return;
+        };
+        crate::list::ensure_state(list, target, COPY_SOURCE);
+        crate::framegen::keep_before_ui(&host.device, list, &texture);
+    }
+
+    /// Frame generation: intercepts the full-screen premultiplied RGBA8 UI
+    /// layer texture and hands it directly to AMD's proxy swap chain
+    /// (`framegen::keep_ui_layer`), returning `true` to skip drawing UI into
+    /// the interpolated 3D frame.
+    fn ui_layer_to_proxy(&self, list: &HostList) -> bool {
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        if !crate::framegen::enabled() || self.targets.len() != 1 {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return false };
+        if !p.over {
+            return false;
+        }
+        let Some(target) = crate::resource::host_resource(self.targets[0] as This) else {
+            return false;
+        };
+        // SAFETY: live target resource.
+        let size = unsafe { target.GetDesc() };
+        let size = [size.Width as u32, size.Height];
+        let mut layer = None;
+        for stage in p.stages.iter().filter(|s| s.shader.stage == "pixel") {
+            for u in &stage.translated().used {
+                let (RootType::Table, Some(Root::Table(table))) =
+                    (u.root, self.roots_ref(false).get(usize::from(u.slot)))
+                else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                if let Some(View::Shader(r, _)) = crate::descriptor::view(handle)
+                    && let Some(t) = crate::resource::host_resource(r as This)
+                {
+                    // SAFETY: live shader-resource texture.
+                    let d = unsafe { t.GetDesc() };
+                    if [d.Width as u32, d.Height] == size {
+                        layer = Some((r as This, t.clone()));
+                    }
+                }
+            }
+        }
+        let (Some((resource, texture)), Some(host)) = (layer, crate::host::host()) else {
+            return false;
+        };
+        crate::list::ensure_state(list, resource, SHADER_READ);
+        crate::framegen::keep_ui_layer(&host.device, list, &texture, size)
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -4819,6 +4940,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if vertices == 3 && instances == 1 {
+            self.keep_frame_before_ui(list);
+            if self.ui_layer_to_proxy(list) {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -4833,6 +4961,11 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            if count == 3 && instances == 1
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            {
+                self.record_framegen_camera(list, p);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list

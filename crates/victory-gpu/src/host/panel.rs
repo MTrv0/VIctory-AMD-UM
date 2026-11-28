@@ -405,8 +405,9 @@ impl CpuMeter {
             self.cores_pct.clear();
             let mut sum = 0.0f32;
             for (&(pi, pt), &(ni, nt)) in self.prev.iter().zip(&now) {
-                let dt = (nt - pt).max(1) as f32;
-                let di = (ni - pi).clamp(0, nt - pt) as f32;
+                let span = (nt - pt).max(1);
+                let dt = span as f32;
+                let di = (ni - pi).clamp(0, span) as f32;
                 let busy = ((1.0 - di / dt) * 100.0).clamp(0.0, 100.0);
                 self.cores_pct.push(busy);
                 sum += busy;
@@ -522,11 +523,21 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
     c.border(0, 0, BASE_W, BASE_H, BORDER);
 
-    // 1. Large coloured FPS header.
-    let fps_str = format!("{:.0} FPS", s.fps.round());
-    c.text(14, 12, 4, fps_color(s.fps), &fps_str);
-    // Subtle FPS decimal & ms badge on the right of the header.
-    let badge = format!("{:.1} FPS", s.fps);
+    // 1. Large coloured FPS header (shows 2x displayed FPS when FrameGen is active).
+    let fg = crate::framegen::active();
+    let shown_fps = if fg { s.fps * 2.0 } else { s.fps };
+    let fps_str = if fg {
+        format!("{:.0} FPS", shown_fps.round())
+    } else {
+        format!("{:.0} FPS", s.fps.round())
+    };
+    c.text(14, 12, 4, fps_color(shown_fps), &fps_str);
+    // Subtle FPS decimal & FG badge on the right of the header.
+    let badge = if fg {
+        format!("{:.1}X2 FG", s.fps)
+    } else {
+        format!("{:.1} FPS", s.fps)
+    };
     c.text(BASE_W - 14 - badge.len() as u32 * 12, 24, 2, MUTED, &badge);
 
     // 2. Resolution | draws | GPU ms.
@@ -722,8 +733,11 @@ pub(super) struct Panel {
     last_size: (u32, u32),
     snap: Option<Snapshot>,
     changed: bool,
+    over_changed: bool,
     buffers: Option<Buffers>,
+    over: Option<Buffers>,
     failed: bool,
+    over_failed: bool,
 }
 
 impl Panel {
@@ -741,8 +755,11 @@ impl Panel {
             last_size: (0, 0),
             snap: None,
             changed: false,
+            over_changed: false,
             buffers: None,
+            over: None,
             failed: false,
+            over_failed: false,
         }
     }
 
@@ -845,12 +862,15 @@ impl Panel {
             history_ms: self.history.iter().copied().collect(),
         });
         self.changed = true;
+        self.over_changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
     }
 
     /// Records the copy of the box onto `back`, a buffer of the swap chain of
-    /// that size and format in the state to be copied into.
+    /// that size and format in the state to be copied into. When FrameGen's UI
+    /// layer is active, stamps the box onto `ui_layer_ahead` too so the HUD
+    /// stays crisp and visible over generated frames as well.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -860,7 +880,7 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        if !shown().load(Ordering::Relaxed) {
             return;
         }
         let Some(snap) = self.snap.as_ref() else {
@@ -870,16 +890,74 @@ impl Panel {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
-            self.changed = true;
+        let changed = std::mem::take(&mut self.changed);
+        if !self.failed {
+            self.failed = !Self::onto(
+                &mut self.buffers,
+                snap,
+                changed,
+                host,
+                list,
+                back,
+                (width, height),
+                format,
+            );
         }
-        let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
+        if !self.over_failed
+            && let Some((layer, read)) = crate::framegen::ui_layer_ahead([width, height])
+        {
+            // SAFETY: open list; live UI layer texture in `read` state between lists.
+            unsafe {
+                list.list.ResourceBarrier(&[transition(
+                    &layer,
+                    read,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+            let over_changed = std::mem::take(&mut self.over_changed);
+            self.over_failed = !Self::onto(
+                &mut self.over,
+                snap,
+                over_changed,
+                host,
+                list,
+                &layer,
+                (width, height),
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+            );
+            // SAFETY: as above.
+            unsafe {
+                list.list.ResourceBarrier(&[transition(
+                    &layer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    read,
+                )]);
+            }
+            list.keep(&layer);
+        }
+        self.cost += began.elapsed();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn onto(
+        buffers: &mut Option<Buffers>,
+        snap: &Snapshot,
+        mut changed: bool,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> bool {
+        let scale = scale(height);
+        if buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            // (What the card may still read stays: a picture's size changes once or twice in a run.)
+            std::mem::forget(buffers.take());
+            *buffers = Buffers::new(host, format, scale);
+            changed = true;
+        }
+        let Some(buffers) = buffers else { return false };
+        if changed {
             buffers.write(snap);
         }
         let (w, h) = size(scale);
@@ -933,7 +1011,7 @@ impl Panel {
             };
             list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
         }
-        self.cost += began.elapsed();
+        true
     }
 }
 

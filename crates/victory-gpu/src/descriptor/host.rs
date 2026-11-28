@@ -3282,6 +3282,34 @@ impl HostHeap {
         }
     }
 
+    /// Gives back a batch of `(id, first, n)` dynamic slot ranges under a
+    /// single `self.next` lock acquisition.
+    pub(crate) fn release_batch(&self, ranges: &[(u64, u32, u32)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given_total = 0u32;
+        for &(id, first, n) in ranges {
+            if id != self.id {
+                continue;
+            }
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                let given = slots.iter().filter(|taken| **taken).count() as u32;
+                given_total = given_total.saturating_add(given);
+                slots.fill(false);
+            }
+        }
+        if given_total > 0 {
+            self.free.fetch_add(given_total, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
