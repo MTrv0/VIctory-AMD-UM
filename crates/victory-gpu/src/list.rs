@@ -1813,6 +1813,72 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+/// The sample masks the title passed to OMSetSampleMaskX (a 64-bit quad
+/// sample mask), the first 8 that differ; how many of them are known; and
+/// the calls with a mask that is not all ones (some samples left out).
+static SAMPLE_MASKS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static SAMPLE_MASKS_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SAMPLE_MASKS_PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// OMSetSampleMaskX (list slot 0x470): still ignored (the pipelines' own
+/// sample masks are kept); the first 8 values that differ are told, and the
+/// calls with a mask that is not all ones counted ([`sample_mask_line`]).
+/// Atomics only: the title calls it from its state flush.
+fn sample_mask_seen(mask: u64) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    if mask != u64::MAX {
+        SAMPLE_MASKS_PARTIAL.fetch_add(1, Relaxed);
+    }
+    let seen = SAMPLE_MASKS_SEEN.load(Acquire);
+    if seen >= SAMPLE_MASKS.len() || SAMPLE_MASKS[..seen].iter().any(|m| m.load(Relaxed) == mask) {
+        return;
+    }
+    // (Two threads with one new value may both tell it: harmless.)
+    let at = SAMPLE_MASKS_SEEN.fetch_add(1, AcqRel);
+    if let Some(slot) = SAMPLE_MASKS.get(at) {
+        slot.store(mask, Relaxed);
+        #[cfg(windows)]
+        let applied = crate::pipeline::quad::on();
+        #[cfg(not(windows))]
+        let applied = false;
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            nth = at + 1,
+            applied,
+            "the title sets a sample mask through its list (OMSetSampleMaskX); applied with VICTORY_SAMPLE_MASK=1 (crate::pipeline::quad), else ignored: the pipelines' own masks are kept"
+        );
+    }
+}
+
+/// For the lead lines (`crate::shadow`): the calls of OMSetSampleMaskX with
+/// a mask that is not all ones, once there are any and as they grow (every
+/// 10 s at most).
+pub(crate) fn sample_mask_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // What the draws under such masks got (`VICTORY_SAMPLE_MASK=1`).
+    #[cfg(windows)]
+    crate::pipeline::quad::line();
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let partial = SAMPLE_MASKS_PARTIAL.load(Relaxed);
+    if partial == TOLD.load(Relaxed) {
+        return;
+    }
+    let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10)) {
+        return;
+    }
+    *at = Some(std::time::Instant::now());
+    TOLD.store(partial, Relaxed);
+    let seen = SAMPLE_MASKS_SEEN.load(Relaxed).min(SAMPLE_MASKS.len());
+    let masks: Vec<String> = SAMPLE_MASKS[..seen].iter().map(|m| format!("{:#x}", m.load(Relaxed))).collect();
+    tracing::info!(
+        "sample masks the title set through its lists (OMSetSampleMaskX, ignored), since the start: {partial} calls with a \
+         mask that is not all ones; the values seen: {}",
+        masks.join(", ")
+    );
+}
+
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
@@ -1857,6 +1923,14 @@ mod state {
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    }
+    /// OMSetSampleMaskX: counted, and kept for the draws that follow
+    /// (`crate::draw::State::set_sample_mask`), which say what was drawn
+    /// under a mask that leaves samples out. Applied to the host only with
+    /// `VICTORY_SAMPLE_MASK=1` (`crate::pipeline::quad`).
+    pub(super) extern "system" fn sample_mask(this: This, mask: u64) {
+        super::sample_mask_seen(mask);
+        with_state(this, |_, s| s.set_sample_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
@@ -2026,6 +2100,7 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as sample_mask;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -2539,9 +2614,10 @@ const fn newer_slot(slot: usize) -> usize {
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
 /// called from the title's state flush with its result unused.
 /// 0x470 is OMSetSampleMaskX (the console header's name).
-/// shortcut: the sample mask is ignored until a title shows it matters.
+/// shortcut: the sample mask is ignored until a title shows it matters
+/// ([`sample_mask`] says what it passes).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::sample_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

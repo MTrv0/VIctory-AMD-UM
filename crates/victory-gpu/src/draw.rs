@@ -177,6 +177,10 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a draw's tables are walked (`State::bind`): whether one of
+    /// them showed a slot null because its view is a placed shader view of
+    /// a texture at address 0 (`crate::descriptor::host::zero_placed`).
+    static ZERO_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -643,6 +647,14 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// The title's last OMSetSampleMaskX on this list, if any (with
+    /// `VICTORY_SAMPLE_MASK=1` forgotten at the next pipeline, as the
+    /// console does: `crate::pipeline::quad`).
+    sample_mask: Option<u64>,
+    /// The pixels of each quad the draw being bound keeps, for its pixel
+    /// shader in the quad sample mask's form
+    /// (`victory_shader::emit::USER_QUAD_MASK`).
+    quad_pixels: u32,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -1119,7 +1131,9 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+/// Outside buffer objects a root view's copy is its 4 MiB window
+/// (`crate::shadow::find_root`; `VICTORY_ROOT_REACH_MB` lets it run on).
+fn root_view(list: &HostList, address: u64, srv: bool, compute: bool, p: &HostPipeline) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -1127,7 +1141,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    let shadow = crate::shadow::find_root(address)?;
+    root_window(&shadow, address, usize::from(srv), compute, p);
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -1139,6 +1154,86 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
+}
+
+/// The programs of `p` for the log: the names the title's build left in
+/// them, else their digests. Only for lines said a few times.
+fn program_names(p: &HostPipeline) -> String {
+    #[cfg(feature = "diagnostics")]
+    {
+        let names: Vec<&str> = p.stages.iter().filter_map(|s| s.shader.name()).collect();
+        if !names.is_empty() {
+            return names.join(" + ");
+        }
+    }
+    p.name.clone()
+}
+
+/// A root view of `kind` (0 constant buffer, 1 shader resource, 2 unordered)
+/// bound to `shadow` at `address`: counted if that is a window outside
+/// buffer objects (`crate::shadow::root_window`), and the first 32 with
+/// under 64 KiB left are told with their programs.
+fn root_window(shadow: &crate::shadow::Shadow, address: u64, kind: usize, compute: bool, p: &HostPipeline) {
+    if let Some(left) = crate::shadow::root_window(shadow, address, kind + 3 * usize::from(compute)) {
+        let (start, len) = shadow.span();
+        tracing::info!(
+            address = format_args!("{address:#x}"),
+            left,
+            window = format_args!("{start:#x}+{len:#x}"),
+            kind = ["CBV", "SRV", "UAV"][kind.min(2)],
+            compute,
+            programs = %program_names(p),
+            "a root view bound near the end of its window outside buffers: a read past the window's end does not read the title's next bytes"
+        );
+    }
+}
+
+/// A draw under a sample mask of the title's that leaves samples out
+/// (OMSetSampleMaskX, which the host does not get: the draw covers every
+/// pixel where the console's covers one, two or three of each 2x2 quad).
+/// Counted by mask; the first 64 pairs of mask and pipeline are told with
+/// their programs. A lock only until those 64 are told.
+fn masked_draw(mask: u64, p: &HostPipeline) {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    static DRAWS: AtomicU64 = AtomicU64::new(0);
+    static FULL: AtomicBool = AtomicBool::new(false);
+    static TOLD: std::sync::Mutex<Option<std::collections::HashSet<(u64, usize)>>> = std::sync::Mutex::new(None);
+    let n = DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() && n >= 1024 {
+        tracing::info!(draws = n, "draws under a sample mask that leaves samples out (OMSetSampleMaskX, not applied), since the start");
+    }
+    if FULL.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let told = told.get_or_insert_with(Default::default);
+    if told.len() >= 64 {
+        FULL.store(true, Ordering::Relaxed);
+        return;
+    }
+    if told.insert((mask, p.pso.as_raw() as usize)) {
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            frame = crate::frame::current(),
+            programs = %program_names(p),
+            "a draw under a sample mask that leaves samples out (OMSetSampleMaskX, not applied): it covers every pixel here"
+        );
+    }
+}
+
+/// A draw or dispatch read through its tables a slot null because its view
+/// is a placed shader view of a texture at address 0: counted, and the first
+/// 16 told with their programs.
+fn zero_null_read(p: &HostPipeline, compute: bool) {
+    use crate::descriptor::host::ZERO_NULL_READS;
+    let n = ZERO_NULL_READS.fetch_add(1, Ordering::Relaxed);
+    if n < 16 {
+        tracing::info!(
+            compute,
+            programs = %program_names(p),
+            "a draw reads through a table a slot left null (a placed shader view of a texture at address 0): it reads zeros there"
+        );
+    }
 }
 
 macro_rules! once {
@@ -1345,6 +1440,11 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // The console puts the pipeline's own sample mask back
+        // (`crate::pipeline::quad`).
+        if crate::pipeline::quad::on() {
+            self.sample_mask = None;
+        }
     }
 
     /// A host compute library bound its own pipeline, root signature and heaps.
@@ -1540,6 +1640,14 @@ impl State {
         crate::draw::stencil_ref(list, reference);
     }
 
+    /// The title's OMSetSampleMaskX (16 samples for each pixel of a 2x2
+    /// quad): kept so that draws under a mask that leaves samples out can be
+    /// named (`masked_draw`), and with `VICTORY_SAMPLE_MASK=1` applied to
+    /// them ([`State::quad_masked`]).
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.sample_mask = Some(mask);
+    }
+
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
@@ -1635,6 +1743,11 @@ impl State {
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
+        }
+        // Only a pixel shader in the quad sample mask's form reads it, in the
+        // second pipeline `quad_masked` picked for this draw.
+        if kind == victory_shader::emit::USER_QUAD_MASK {
+            return self.quad_pixels;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
@@ -1749,6 +1862,31 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
+    /// The host pipeline a draw of `p` under the title's quad sample `mask`
+    /// (not all ones) runs with `VICTORY_SAMPLE_MASK=1`: the title
+    /// pipeline's second one, whose pixel shader discards the pixels of each
+    /// quad the mask leaves out, given the four pixels' bits; `p` itself
+    /// where the mask leaves no pixel out, and (counted) while that pipeline
+    /// is being made, for a pipeline without a pixel shader and for one whose
+    /// second pipeline was not made (`crate::pipeline::quad`).
+    fn quad_masked<'a>(&mut self, p: &'a HostPipeline, mask: u64) -> &'a HostPipeline {
+        use crate::pipeline::quad;
+        let (bits, exact) = quad::pixels(mask, p.samples);
+        if bits == 0b1111 {
+            quad::counted(None, bits, exact);
+            return p;
+        }
+        let variant = crate::pipeline::quad_pipeline(self.pipeline as This);
+        quad::counted(Some(&variant), bits, exact);
+        match variant {
+            quad::Variant::Masked(masked) if masked.mesh == p.mesh => {
+                self.quad_pixels = bits;
+                masked
+            }
+            _ => p,
+        }
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
@@ -1766,6 +1904,10 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        let p = match self.sample_mask {
+            Some(mask) if mask != u64::MAX && crate::pipeline::quad::on() => self.quad_masked(p, mask),
+            _ => p,
+        };
         if !self.bind(list, p, false) {
             return false;
         }
@@ -1847,6 +1989,13 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        if !compute
+            && let Some(mask) = self.sample_mask
+            && mask != u64::MAX
+            && crate::shadow::leads()
+        {
+            masked_draw(mask, p);
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -1935,6 +2084,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        ZERO_READ.set(false);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -2050,7 +2200,7 @@ impl State {
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false, p) {
                             return false;
                         }
                         continue;
@@ -2062,12 +2212,12 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased, p) {
                             return false;
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = root_view(list, address, srv, compute, p) else {
                         continue;
                     };
                     if biased {
@@ -2120,10 +2270,13 @@ impl State {
                 } else {
                     RootWrites::NotThisView
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, p) {
                     return false;
                 }
             }
+        }
+        if ZERO_READ.replace(false) {
+            zero_null_read(p, compute);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -2149,6 +2302,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: RootWrites,
+        p: &HostPipeline,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2170,6 +2324,7 @@ impl State {
         };
         let pipeline_id = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+            root_window(s, a, 2, compute, p);
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             match writes {
@@ -2272,6 +2427,7 @@ impl State {
         param: u32,
         compute: bool,
         biased: bool,
+        p: &HostPipeline,
     ) -> bool {
         let heap = match self.heaps[0] {
             0 => None,
@@ -2290,7 +2446,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
                 let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return false;
                 };
@@ -2327,6 +2483,7 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
+            root_window(s, *a, 1, compute, p);
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
@@ -4492,6 +4649,9 @@ impl State {
         let written = written || table.checked_sub(heap.start).is_none_or(|at| at % 32 != 0);
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view, written);
+            if crate::descriptor::host::zero_placed(&view) {
+                ZERO_READ.set(true);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4616,6 +4776,9 @@ impl State {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view, written);
+                        if crate::descriptor::host::zero_placed(&view) {
+                            ZERO_READ.set(true);
+                        }
                     }
                 }
                 for k in selected {
@@ -4627,6 +4790,9 @@ impl State {
                         && let Some(kind) = view_kind(&view)
                     {
                         readable(list, kind, &view, group.indexed_written);
+                        if crate::descriptor::host::zero_placed(&view) {
+                            ZERO_READ.set(true);
+                        }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -4695,6 +4861,9 @@ impl State {
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view, group.written_at(k));
+                            if crate::descriptor::host::zero_placed(&view) {
+                                ZERO_READ.set(true);
+                            }
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
@@ -4749,6 +4918,9 @@ impl State {
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view, group.written_at(k));
+                            if crate::descriptor::host::zero_placed(&view) {
+                                ZERO_READ.set(true);
+                            }
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4843,23 +5015,6 @@ impl State {
         out
     }
 
-    fn record_framegen_camera(&self, list: &HostList, pipeline: &HostPipeline) {
-        if !crate::framegen::ml_enabled() {
-            return;
-        }
-        // The confirmed 1.0.2.1 velocity pass, identified by both shaders.
-        if !pipeline.stages.iter().any(|s| s.shader.hash == "4adcfeaa24ae6450")
-            || !pipeline.stages.iter().any(|s| s.shader.hash == "9ab96b7a002d6ac8")
-        {
-            return;
-        }
-        let Some(Root::Table(table)) = self.roots_ref(false).get(1) else { return };
-        let Some(handle) = table.checked_add(8 * 4) else { return };
-        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
-        let Some(viewport) = self.viewports.first() else { return };
-        crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
-    }
-
     /// Frame generation: at a full-screen draw that lays the UI layer over
     /// the finished 3D frame (`HostPipeline::over`), captures the pure 3D
     /// target before UI composition (`framegen::keep_before_ui`).
@@ -4929,6 +5084,26 @@ impl State {
         crate::framegen::keep_ui_layer(&host.device, list, &texture, size)
     }
 
+    /// Frame generation 4 (`VICTORY_FIDELITYFX_FRAMEGEN=4`): the camera of
+    /// the title's full-screen velocity pass ([`crate::framegen::camera`]).
+    fn record_framegen_camera(&self, list: &HostList) {
+        if !crate::framegen::ml_enabled() {
+            return;
+        }
+        let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        // The confirmed 1.0.2.1 velocity pass, identified by both shaders.
+        if !pipeline.stages.iter().any(|s| s.shader.hash == "4adcfeaa24ae6450")
+            || !pipeline.stages.iter().any(|s| s.shader.hash == "9ab96b7a002d6ac8")
+        {
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(false).get(1) else { return };
+        let Some(handle) = table.checked_add(8 * 4) else { return };
+        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
+        let Some(viewport) = self.viewports.first() else { return };
+        crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -4961,10 +5136,8 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            if count == 3 && instances == 1
-                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            {
-                self.record_framegen_camera(list, p);
+            if count == 3 && instances == 1 {
+                self.record_framegen_camera(list);
             }
             // SAFETY: an open list with everything set.
             unsafe {

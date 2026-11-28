@@ -32,6 +32,11 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+pub(crate) mod lazy;
+mod tally;
+pub use lazy::commit_range;
+pub use tally::{TitleMemory, memory_line, title_memory};
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -137,6 +142,14 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // `VICTORY_LAZY_COMMIT=1`: a big region is reserved (with the write
+    // watch above, which then covers what is committed in it later) and
+    // committed on first touch (`lazy`).
+    let lazy = constrained
+        && !placeholder
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && lazy::wanted(size, protect);
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -144,7 +157,7 @@ pub extern "system" fn XMemVirtualAlloc(
             GetCurrentProcess(),
             base,
             size,
-            kind,
+            if lazy { kind & !MEM_COMMIT } else { kind },
             protect,
             if constrained {
                 &mut parameter
@@ -154,6 +167,15 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    // No room in the lazy table: committed at the call after all.
+    // SAFETY: our reservation, just made.
+    if lazy && !at.is_null() && !lazy::add(at as usize, size, protect) && unsafe { VirtualAlloc(at, size, MEM_COMMIT, protect) }.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: as above.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
+        commit_refused(size, "virtual memory", error);
+        return std::ptr::null_mut();
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -180,6 +202,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // Counted for the memory line (`tally`): what is committed this way.
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        let base_of = if constrained { at as usize } else { allocation_base(at) };
+        tally::region_committed(base_of, at as usize, size);
+    }
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -192,6 +219,24 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// The base of the allocation `at` lies in (`at` if the host cannot say).
+fn allocation_base(at: *const c_void) -> usize {
+    // SAFETY: plain data; zero is a valid value.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: our own process and a sized structure.
+    let n = unsafe { VirtualQueryEx(GetCurrentProcess(), at, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if n == 0 { at as usize } else { info.AllocationBase as usize }
+}
+
+/// Whether the first page at `at` is committed.
+fn committed_at(at: *const c_void) -> bool {
+    // SAFETY: plain data; zero is a valid value.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: our own process and a sized structure.
+    let n = unsafe { VirtualQueryEx(GetCurrentProcess(), at, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0 && info.State == MEM_COMMIT
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -243,6 +288,8 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        // A lazy region is committed whole to the title.
+        lazy::as_committed(&mut info.host);
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -328,6 +375,8 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    tally::DEFAULT_CALLS.fetch_add(1, Ordering::Relaxed);
+    tally::DEFAULT_BYTES.fetch_add(size as u64, Ordering::Relaxed);
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -350,6 +399,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    // For the memory line: the room for alignment we add, and the host
+    // allocator's own above an alignment of 16 (it adds the alignment again).
+    let align = layout.align() as u64;
+    tally::DEFAULT_ALIVE.fetch_add(layout.size() as u64, Ordering::Relaxed);
+    tally::DEFAULT_OVER_OURS.fetch_add(align, Ordering::Relaxed);
+    if align > 16 {
+        tally::DEFAULT_OVER_HEAP.fetch_add(align, Ordering::Relaxed);
+    }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -370,11 +427,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            tally::released(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        tally::DEFAULT_ALIVE.fetch_sub(size as u64, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -449,8 +508,12 @@ impl Section {
             if !self.whole && self.backing.is_none() && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
+            let mut new = 0;
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                new += usize::from(self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel) >> (p % 64) & 1 == 0);
+            }
+            if !self.whole {
+                tally::SECTION_COMMITTED.fetch_add((new * PAGE) as u64, Ordering::Relaxed);
             }
             page += run;
         }
@@ -477,11 +540,23 @@ impl Section {
         if self.backing.is_none() && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
+        let mut new = 0;
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            new += usize::from(word.fetch_or(bit, Ordering::AcqRel) & bit == 0);
         }
+        tally::SECTION_COMMITTED.fetch_add((new * PAGE) as u64, Ordering::Relaxed);
         true
+    }
+
+    /// Bytes of it committed now, as far as its bits know.
+    fn committed_bytes(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        if self.whole {
+            return (self.pages * PAGE) as u64;
+        }
+        let pages: u32 = self.committed.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
+        pages as u64 * PAGE as u64
     }
 }
 
@@ -503,6 +578,8 @@ impl Drop for Section {
                 })
             };
         }
+        tally::SECTIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        tally::SECTION_COMMITTED.fetch_sub(self.committed_bytes(), std::sync::atomic::Ordering::Relaxed);
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
@@ -846,7 +923,7 @@ fn section_of(pages: usize, in_place: bool) -> Option<Section> {
     // For the GPU side's in-place path and census: only a committed section
     // can be opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, whole);
-    Some(Section {
+    let section = Section {
         handle,
         pages,
         window: std::sync::OnceLock::new(),
@@ -854,7 +931,10 @@ fn section_of(pages: usize, in_place: bool) -> Option<Section> {
         // Under Wine `commit` answers for itself.
         whole: whole && !on_wine(),
         backing: None,
-    })
+    };
+    tally::SECTIONS.fetch_add(1, Ordering::Relaxed);
+    tally::SECTION_COMMITTED.fetch_add(section.committed_bytes(), Ordering::Relaxed);
+    Some(section)
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -908,6 +988,17 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
+    tally::start();
+    let owned = tally::PAGES_OWNED.fetch_add((n * PAGE) as u64, Ordering::Relaxed) + (n * PAGE) as u64;
+    let calls = tally::PAGE_ALLOCS.fetch_add(1, Ordering::Relaxed) + 1;
+    if tally::said(calls) {
+        tracing::info!(
+            "the title allocates physical pages: call {calls}, {n} pages ({} MB), flags {flags:#x}, in {} sections; {} MB owned now",
+            n * PAGE / MIB,
+            sections.len(),
+            owned >> 20,
+        );
+    }
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
@@ -931,7 +1022,21 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    let freed = (gone.len() * PAGE) as u64;
+    let known = gone.len();
     drop(gone);
+    let owned = tally::PAGES_OWNED.fetch_sub(freed, Ordering::Relaxed).saturating_sub(freed);
+    tally::PAGES_FREED.fetch_add(freed, Ordering::Relaxed);
+    let calls = tally::PAGE_FREES.fetch_add(1, Ordering::Relaxed) + 1;
+    if tally::said(calls) {
+        tracing::info!(
+            "the title frees physical pages: call {calls}, {n} pages asked, {known} of them known ({} MB); {} MB owned now, {} MB committed in {} sections",
+            freed >> 20,
+            owned >> 20,
+            tally::SECTION_COMMITTED.load(Ordering::Relaxed) >> 20,
+            tally::SECTIONS.load(Ordering::Relaxed),
+        );
+    }
     1
 }
 
@@ -2487,9 +2592,21 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
-    // Splitting and joining placeholders changes nothing they show.
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+    // Splitting and joining placeholders changes nothing they show; a
+    // release that keeps the placeholder of committed memory that had
+    // replaced one frees that memory.
+    let placeholders_only = kind & MEM_COALESCE_PLACEHOLDERS != 0
+        || kind & MEM_PRESERVE_PLACEHOLDER != 0 && !committed_at(address);
+    if !placeholders_only {
         victory_gpu::title_memory_freed(address as usize, size);
+        if kind & MEM_RELEASE != 0 {
+            tally::released(address as usize, size);
+            // Out of the lazy table before the host frees it. (A decommit
+            // leaves the region lazy: a touch of a decommitted page then
+            // commits zeros where the host would fault, which no correct
+            // title can tell.)
+            lazy::released(address as usize);
+        }
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -3104,6 +3221,32 @@ mod tests {
             );
         }
         assert_eq!(XMemFreePhysicalPages(1024, pages.as_ptr()), 1);
+    }
+
+    /// The memory line's counters of physical pages: a section knows what
+    /// of it is committed, page by page, once; calls and frees only grow.
+    #[test]
+    fn tally_of_physical_pages() {
+        if on_wine() {
+            return;
+        }
+        let before = title_memory();
+        let pages = allocate(4);
+        let section = page_table().pages.get(&pages[0]).cloned().expect("known page").section;
+        assert_eq!(section.committed_bytes(), 0);
+        assert!(write_physical(&pages[1..3], 0, &vec![1u8; 2 * PAGE]));
+        assert_eq!(section.committed_bytes(), 2 * PAGE as u64);
+        // Written again: nothing more committed.
+        assert!(write_physical(&pages[1..3], 5, &[2; 10]));
+        assert_eq!(section.committed_bytes(), 2 * PAGE as u64);
+        let middle = title_memory();
+        assert!(middle.page_allocs > before.page_allocs);
+        drop(section);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        let after = title_memory();
+        assert!(after.page_frees > middle.page_frees);
+        assert!(after.pages_freed >= before.pages_freed + 4 * PAGE as u64);
+        assert!(memory_line().contains("physical pages"));
     }
 
     /// `n` pages of one new allocation.

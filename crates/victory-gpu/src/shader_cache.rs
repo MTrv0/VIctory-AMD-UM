@@ -34,6 +34,8 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// The folder of [`CACHE`].
+static FOLDER: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made (served as they
@@ -61,12 +63,19 @@ fn refresh_in_runs() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
-            let _ = CACHE.set(cache);
+            if CACHE.set(cache).is_ok() {
+                let _ = FOLDER.set(dir);
+            }
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
+}
+
+/// The shader cache's folder, if there is one.
+pub(crate) fn folder() -> Option<&'static std::path::Path> {
+    FOLDER.get().map(PathBuf::as_path)
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -192,13 +201,44 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 }
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+/// there is one, and the cache entry it was read from (none when it was not
+/// cached).
+pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
-        None => translate(container),
+        Some(cache) => cached_at(cache, &build(), SOURCE, container, translate, refresh_in_runs()),
+        None => translate(container).map(|s| (s, None)),
     }
+}
+
+/// [`host_shader`] for the console's quad sample mask
+/// (`victory_shader::emit::translate_quad_masked`, `crate::pipeline::quad`):
+/// cached under a key of its own ([`build`] and a mark), so the plain
+/// translation's entry of the same container stays as it is.
+#[cfg(windows)]
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
+    let translate = |c: &[u8]| victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => {
+            let mut key = blake3::Hasher::new();
+            key.update(&build());
+            key.update(b"quad sample mask 1");
+            cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
+        }
+        None => translate(container).map(|s| (s, None)),
+    }
+}
+
+/// The host code of the cache entry at `path` (one [`host_shader`] named),
+/// read as every entry is ([`read_entry`]); `None` if it is gone or does
+/// not read. The caller checks it is the code it had.
+pub(crate) fn entry_dxil(path: &std::path::Path) -> Option<Vec<u8>> {
+    read_entry(path).map(|(shader, _)| shader.dxil)
+}
+
+/// A cache entry: the shader and the build of the translator that made it.
+fn read_entry(path: &std::path::Path) -> Option<(HostShader, Vec<u8>)> {
+    std::fs::read(path).ok().and_then(|b| decode(&b))
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -246,6 +286,19 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
+    cached_at(cache, build, source, container, translate, refresh).map(|(shader, _)| shader)
+}
+
+/// [`cached_by`], and the entry the shader was read from (none if it was
+/// translated without one, every try at the entry having failed).
+fn cached_at(
+    cache: &Cache,
+    build: &[u8; 32],
+    source: &str,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    refresh: bool,
+) -> Result<(HostShader, Option<PathBuf>), String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -257,7 +310,7 @@ fn cached_by(
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some((shader, made_by)) = read_entry(&path) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
@@ -287,13 +340,13 @@ fn cached_by(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return Ok(shader);
+            return Ok((shader, Some(path)));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|shader| (shader, None))
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
@@ -577,6 +630,25 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail, false).is_err());
+    }
+
+    /// The entry a translation came from gives its host code back
+    /// (`pipeline::held`), and nothing once it is gone or damaged.
+    #[test]
+    fn entries_give_their_host_code_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let translate = |_: &[u8]| Ok(shader());
+        let (first, entry) = cached_at(&cache, &[3; 32], SOURCE, b"held container", translate, false).unwrap();
+        let entry = entry.expect("translated into an entry");
+        assert_eq!(entry_dxil(&entry), Some(first.dxil.clone()));
+        // A hit names the same entry.
+        let (_, again) = cached_at(&cache, &[3; 32], SOURCE, b"held container", translate, false).unwrap();
+        assert_eq!(again.as_deref(), Some(entry.as_path()));
+        std::fs::write(&entry, b"VSH2 broken").unwrap();
+        assert_eq!(entry_dxil(&entry), None);
+        std::fs::remove_file(&entry).unwrap();
+        assert_eq!(entry_dxil(&entry), None);
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

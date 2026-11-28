@@ -961,6 +961,8 @@ impl Panel {
             buffers.write(snap);
         }
         let (w, h) = size(scale);
+        #[cfg(feature = "diagnostics")]
+        let host_list = list;
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -1010,6 +1012,23 @@ impl Panel {
                 back: 1,
             };
             list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            // With frame generation the title's UI layer is laid over every
+            // frame shown, after this (its black bars in a cutscene hid the
+            // top of the box): the box goes onto that layer too.
+            #[cfg(feature = "diagnostics")]
+            if format == DXGI_FORMAT_R8G8B8A8_UNORM
+                && let Some((layer, read)) = crate::framegen::ui_layer_ahead([width, height])
+            {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&layer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.ResourceBarrier(&[transition(&layer, read, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+                list.ResourceBarrier(&[transition(&layer, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+                host_list.keep(&layer);
+            }
         }
         true
     }

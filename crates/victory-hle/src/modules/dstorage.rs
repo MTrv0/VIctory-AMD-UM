@@ -154,7 +154,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    if walls_trace() > 0 {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    }
     put(out, file)
 }
 
@@ -1606,6 +1608,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
         std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
+        if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NOACCESS as i32) {
+            super::xmem::lazy::retry(out.as_ptr() as usize + done, out.len() - done);
+        }
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1625,7 +1630,8 @@ fn into_destination(
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
-        // bytes are there.
+        // bytes are there. (`VICTORY_LAZY_COMMIT`: and committed.)
+        super::xmem::commit_range(request.destination as usize, len);
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.

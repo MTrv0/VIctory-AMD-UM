@@ -3,6 +3,8 @@
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
+# -FrameGen     AMD FidelityFX frame generation on the host's upscaled frames (diag build; FSR 4K
+#               quality unless -Fsr4K names another, and without VICTORY_THIN)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -11,6 +13,7 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [switch]$FrameGen,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -44,6 +47,11 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_AMBIENT_RT = '0.7,1.5' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($FrameGen) {
+    # Frame generation takes its depth and motion from the host's FSR upscale.
+    $settings.VICTORY_FIDELITYFX_FRAMEGEN = '1'; $settings.VICTORY_THIN = '0'
+    if (-not $Fsr4K) { $settings.VICTORY_FSR_4K = 'quality' }
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"

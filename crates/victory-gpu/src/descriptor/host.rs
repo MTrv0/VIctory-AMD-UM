@@ -248,6 +248,9 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// The title slots made null from a placed shader view of a texture at
+    /// address 0 ([`zero_placed`], [`ZERO_NULL_ALIVE`]).
+    zero_null: Slots,
 }
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
@@ -629,6 +632,10 @@ pub(crate) fn read_all(start: u64) {
 pub(crate) struct Spans {
     /// When a newer view makes an older one stale.
     rule: Rule,
+    /// Under [`Rule::Start`] and [`Rule::Due`]: of the spans that start
+    /// within [`HEAD`] bytes of a newer view, only those that share bytes
+    /// with it clash ([`stale_exact`]); false: all of them, as before.
+    exact: bool,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
     by_slot: std::collections::HashMap<u32, u64>,
     /// The level each slot's view starts at, and where what it is read from
@@ -655,6 +662,9 @@ pub(crate) enum Rule {
     /// bytes (or the older within its own). No two textures share the
     /// block of their smallest levels. A view that only reaches into the
     /// address range of an older texture's larger levels says nothing.
+    /// With [`Spans::exact`] (the default) a span that starts within those
+    /// bytes is stale only if it shares bytes with the newer view: textures
+    /// of the 256-byte modes lie end to end on 256-byte lines.
     #[default]
     Start,
     /// Whenever their spans at full size overlap (the rule until run
@@ -736,11 +746,23 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start | Rule::Due => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start | Rule::Due => {
+                let near = self.by_start.range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD));
+                // Exact: a span near the view's start clashes only if they
+                // share bytes (the same start, or one reaches into the
+                // other). Neighbours laid end to end in the 256-byte modes
+                // (all 48 told in run `due` ended where the newer began) are
+                // left alone. Views at address 0 as before: nothing is there.
+                let exact = self.exact && start != 0;
+                let (clash, spared): (Vec<_>, Vec<_>) = near
+                    .map(|(&at, span)| (at, span))
+                    .partition(|&(at, span)| !exact || at == 0 || at == start || (at < start && span.0 > start) || (at > start && at < end));
+                if newer && !spared.is_empty() {
+                    let slots: usize = spared.iter().map(|(_, span)| span.1.len()).sum();
+                    STALE_SPARED.fetch_add(slots as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                clash.into_iter().map(|(at, _)| at).collect()
+            }
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -949,6 +971,22 @@ fn stale_rule() -> Rule {
         _ => Rule::Due,
     })
 }
+
+/// Whether [`Rule::Start`] and [`Rule::Due`] judge exactly
+/// ([`Spans::exact`]): an older view that starts within 4 KiB of a newer one
+/// is stale only if their spans at full size share bytes. On by default;
+/// `VICTORY_STALE_EXACT=0`: every span that starts within 4 KiB, as before
+/// (in run `due` 18,057 slots a run, and each of the 48 told ended where the
+/// newer view began: small textures laid end to end).
+fn stale_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STALE_EXACT").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: slots of views a newer view written within 4 KiB of
+/// their start would have made stale under the window rule, and the exact
+/// rule left alone (they share no bytes with it).
+pub(crate) static STALE_SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`stale_rule`] as `VICTORY_STALE_TEXTURES` names it, for the log.
 pub(crate) fn stale_rule_name() -> &'static str {
@@ -2129,6 +2167,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            zero_null: Slots::new(if sampler { 0 } else { count as usize }),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2647,6 +2686,7 @@ impl HostHeap {
                 continue;
             };
             if let Some(kept) = make(&view, self.at(slot)) {
+                self.zero_null_is(slot, false);
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -2756,6 +2796,7 @@ impl HostHeap {
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
+                self.zero_null_is(index, false);
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
                 self.clear_twin(index);
@@ -2872,6 +2913,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
+                self.zero_null_is(f.index, false);
                 self.keep(f.index, kept);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
@@ -2972,6 +3014,7 @@ impl HostHeap {
             return;
         };
         self.made.set(index, 0);
+        self.zero_null_is(index, false);
         if key == 0 {
             return;
         }
@@ -3171,6 +3214,7 @@ impl HostHeap {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
+                    placed.exact = stale_exact();
                     self.spanned.put(index);
                     let stale = placed.note_why(index, start, end, !seen);
                     placed.shows(index, first, held);
@@ -3848,6 +3892,7 @@ impl HostHeap {
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
+                self.zero_null_is(index, false);
                 self.make_null(index);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
@@ -3930,6 +3975,7 @@ impl HostHeap {
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    self.zero_null_is(index, false);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
@@ -3957,6 +4003,7 @@ impl HostHeap {
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
+            self.zero_null_is(index, kept.is_none() && zero_placed(&view));
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
@@ -3973,6 +4020,23 @@ impl HostHeap {
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
         self.made.get(index).unwrap_or(0) == 0
+    }
+
+    /// Slot `index` was made: `null_at_zero`, null from a placed shader view
+    /// of a texture at address 0 ([`zero_placed`]). Kept in
+    /// [`ZERO_NULL_ALIVE`]. Under the lock of `made`; atomics only.
+    fn zero_null_is(&self, index: u32, null_at_zero: bool) {
+        use std::sync::atomic::Ordering::AcqRel;
+        if null_at_zero {
+            let bit = 1u64 << (index % 64);
+            if let Some(bits) = self.zero_null.0.get(index as usize / 64)
+                && bits.fetch_or(bit, AcqRel) & bit == 0
+            {
+                ZERO_NULL_ALIVE.fetch_add(1, AcqRel);
+            }
+        } else if self.zero_null.remove(index) {
+            ZERO_NULL_ALIVE.fetch_sub(1, AcqRel);
+        }
     }
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
@@ -5139,21 +5203,34 @@ fn make_twinned(
                 // shortcut: unordered access to a texture the title placed
                 // itself is not mirrored; give it a resource as shader
                 // views of such textures get when a dispatch writes one.
-                // Each texture is said once (the first 64), with how many times
-                // such a view was asked for so far: what shaders write through
-                // them is lost.
-                static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
-                static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                // A shader view gets here when no resource could be made at
+                // its address: at address 0 (the title writes the views of
+                // streamed textures before they have memory: 4,096 to 8,191
+                // a run, all at 0) or where creation failed. Each texture is
+                // said once (the first 64 of each kind), with how many times
+                // such a view was asked for so far.
+                static SAID: Mutex<std::collections::BTreeSet<(bool, u64)>> = Mutex::new(std::collections::BTreeSet::new());
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let kind = if *unordered { PLACED_NULL_UNORDERED } else if at == 0 { PLACED_NULL_AT_ZERO } else { PLACED_NULL_ELSEWHERE };
+                let times = PLACED_NULL[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-                if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
-                    tracing::warn!(
-                        address = format_args!("{at:#x}"),
-                        times,
-                        "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
-                        &desc[..10]
-                    );
+                if (said.iter().filter(|s| s.0 == *unordered).count() < 64 && said.insert((*unordered, at))) || times.is_power_of_two() {
+                    if *unordered {
+                        tracing::warn!(
+                            address = format_args!("{at:#x}"),
+                            times,
+                            "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
+                            &desc[..10]
+                        );
+                    } else {
+                        tracing::warn!(
+                            address = format_args!("{at:#x}"),
+                            times,
+                            "placed shader view of a texture left null ({}): reads through it give zeros: resource {resource:?}, view {:?}",
+                            if at == 0 { "at address 0, no memory yet" } else { "no texture could be made there" },
+                            &desc[..10]
+                        );
+                    }
                 }
                 return None;
             }
@@ -5542,6 +5619,69 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
         }
         _ => false,
     }
+}
+
+/// Since the start, placed texture views the host left null, by kind: shader
+/// views at address 0, shader views elsewhere (no texture could be made),
+/// unordered views (never mirrored).
+pub(crate) static PLACED_NULL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) const PLACED_NULL_AT_ZERO: usize = 0;
+pub(crate) const PLACED_NULL_ELSEWHERE: usize = 1;
+pub(crate) const PLACED_NULL_UNORDERED: usize = 2;
+
+/// Title slots that are null now because their view is a placed shader view
+/// of a texture at address 0 ([`zero_placed`]), over all heaps.
+/// shortcut: a heap let go takes its slots' count with it unsubtracted.
+pub(crate) static ZERO_NULL_ALIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Since the start: draws and dispatches that read through their tables a
+/// slot null for [`zero_placed`] (`draw.rs`). Shaders that pick textures by
+/// index read such slots too, but which draw reads which slot is not known.
+pub(crate) static ZERO_NULL_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Every 10 s while they change (`crate::shadow`'s lead lines): placed
+/// texture views left null, by kind; slots null now from a shader view at
+/// address 0, and draws that read one through a table; and the slots the
+/// exact stale rule left alone ([`STALE_SPARED`]).
+pub(crate) fn null_views_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<(std::time::Instant, [u64; 6])>> = Mutex::new(None);
+    let now = [
+        PLACED_NULL[PLACED_NULL_AT_ZERO].load(Relaxed),
+        PLACED_NULL[PLACED_NULL_ELSEWHERE].load(Relaxed),
+        PLACED_NULL[PLACED_NULL_UNORDERED].load(Relaxed),
+        ZERO_NULL_ALIVE.load(Relaxed).max(0) as u64,
+        ZERO_NULL_READS.load(Relaxed),
+        STALE_SPARED.load(Relaxed),
+    ];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let due = last.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(10));
+    if !due || last.as_ref().is_some_and(|(_, was)| *was == now) || now.iter().all(|&n| n == 0) {
+        return;
+    }
+    *last = Some((std::time::Instant::now(), now));
+    tracing::info!(
+        "placed texture views left null, since the start: {} shader views at address 0 (no memory yet), {} shader views \
+         elsewhere (no texture could be made), {} unordered views (not mirrored: writes lost); {} title slots null now \
+         from a shader view at address 0, {} draws and dispatches read one through a table (shaders that pick textures \
+         by index are not counted); VICTORY_STALE_EXACT={}: {} slots of neighbours within 4 KiB that share no bytes with \
+         the newer view left alone",
+        now[0],
+        now[1],
+        now[2],
+        now[3],
+        now[4],
+        u8::from(stale_exact()),
+        now[5]
+    );
+}
+
+/// Whether `view` is a placed shader view of a texture at address 0: the
+/// host has nothing to make there (`crate::resource::create_at_address`
+/// refuses address 0), so a slot made from it is null and reads zeros. A
+/// pure look at the record, for the draws that read one.
+pub(crate) fn zero_placed(view: &View) -> bool {
+    matches!(view, View::Placed(false, resource, desc) if resource[0] != 1 && desc[10] == 0 && desc[11] == 0)
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view
@@ -6689,6 +6829,78 @@ mod tests {
             spans.forget(4);
             assert!(!spans.descs.contains_key(&4));
         }
+    }
+
+    /// `VICTORY_STALE_EXACT` (the default): of the spans that start within
+    /// 4 KiB of a newer view, only those that share bytes with it are stale.
+    /// Small textures laid end to end (as in run `due`: 0xb00 bytes each on
+    /// 256-byte lines) stay; a true overlap from below, a start inside and
+    /// the same start with another end are stale. With the window rule
+    /// (`VICTORY_STALE_EXACT=0`, `exact: false`) the neighbours are stale
+    /// too, as before.
+    #[test]
+    fn exact_rule_spares_neighbours_end_to_end() {
+        let at = 0xb_6c28_1d00u64;
+        for rule in [Rule::Start, Rule::Due] {
+            for exact in [true, false] {
+                let mut spans = Spans { rule, exact, ..Default::default() };
+                // Three textures end to end, each 0xb00 bytes.
+                assert!(spans.note(1, at, at + 0xb00, true).is_empty());
+                let second = spans.note(2, at + 0xb00, at + 0x1600, true);
+                let third = spans.note(3, at + 0x1600, at + 0x2100, true);
+                if exact {
+                    assert!(second.is_empty() && third.is_empty(), "{rule:?}");
+                    let mut all = spans.slots_in(0, u64::MAX);
+                    all.sort_unstable();
+                    assert_eq!(all, [1, 2, 3]);
+                } else {
+                    // The window rule: each made the one before stale.
+                    assert_eq!(second, [1]);
+                    assert_eq!(third, [2]);
+                    assert_eq!(spans.slots_in(0, u64::MAX), [3]);
+                    continue;
+                }
+                // A true overlap from below: a view that starts before slot
+                // 3's texture and reaches into it (and ends slot 2's).
+                let mut stale = spans.note(4, at + 0x1000, at + 0x1800, true);
+                stale.sort_unstable();
+                assert_eq!(stale, [2, 3]);
+                // A start inside a newer view's span: stale.
+                assert!(spans.note(5, at + 0x3000, at + 0x3c00, true).is_empty());
+                assert_eq!(spans.note(6, at + 0x2f00, at + 0x3100, true), [5]);
+                // The same start with another end: stale.
+                assert_eq!(spans.note(7, at + 0x2f00, at + 0x2f80, true), [6]);
+                // A view at address 0 (no memory yet) as before: by the window.
+                assert!(spans.note(8, 0, 0x800, true).is_empty());
+                assert_eq!(spans.note(9, 0x900, 0x1000, true), [8]);
+            }
+        }
+        // Neighbours spared were counted.
+        assert!(STALE_SPARED.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+    }
+
+    /// Under the window rule (`exact: false`) every case above is stale
+    /// too, and a neighbour that ends where the newer one begins as well.
+    #[test]
+    fn window_rule_makes_overlaps_and_neighbours_stale() {
+        let at = 0x7_0000_0000u64;
+        let mut spans = Spans { rule: Rule::Due, exact: false, ..Default::default() };
+        assert!(spans.note(1, at, at + 0x800, true).is_empty());
+        // Overlap from below.
+        assert_eq!(spans.note(2, at + 0x400, at + 0xc00, true), [1]);
+        // A start inside.
+        assert_eq!(spans.note(3, at + 0x300, at + 0x500, true), [2]);
+        // The same start, another end.
+        assert_eq!(spans.note(4, at + 0x300, at + 0x600, true), [3]);
+        // A neighbour end to end.
+        assert_eq!(spans.note(5, at + 0x600, at + 0x900, true), [4]);
+        // A draw's view next to slot 5: left out, nothing stale.
+        assert!(spans.note(6, at + 0x900, at + 0xa00, false).is_empty());
+        assert_eq!(spans.by_slot.get(&6), None);
+        // Under the exact rule the draw's neighbour is in the spans.
+        spans.exact = true;
+        assert!(spans.note(6, at + 0x900, at + 0xa00, false).is_empty());
+        assert_eq!(spans.by_slot.get(&6), Some(&(at + 0x900)));
     }
 
     /// One texture in two sizes, against textures that only look alike.

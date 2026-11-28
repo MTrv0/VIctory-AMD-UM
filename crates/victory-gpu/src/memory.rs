@@ -80,8 +80,29 @@ use crate::shadow::Shadow;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
-/// An arena's bytes.
+/// An arena's bytes with the ray-tracing structure builder on.
 const ARENA: u64 = 64 << 20;
+
+/// An arena's bytes: [`ARENA`] with the builder (`VICTORY_BVH_BUILDER=1`),
+/// which takes pages by the thousand; 4 MiB without it, where a run holds
+/// a handful of pages (6 in every log) and each arena is committed three
+/// times over (its reservation, the copy in the PC's memory, the copy on
+/// the card): 180 MB less commit. `VICTORY_ARENA_MB=<1..=64>` sets it.
+fn arena() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        let mb = std::env::var("VICTORY_ARENA_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| (1..=64).contains(mb))
+            .unwrap_or(if builder { ARENA >> 20 } else { 4 });
+        if mb << 20 != ARENA {
+            tracing::info!(mb, "title memory by address: arenas of this size (VICTORY_ARENA_MB)");
+        }
+        mb << 20
+    })
+}
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -434,11 +455,11 @@ impl Memory {
                 );
             }
         };
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let Some(at) = crate::upload::reserve(arena() as usize) else {
             failed(0);
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(n) = crate::shadow::by_address(at as u64, arena()).and_then(|s| self.number(s)) else {
             failed(1);
             // SAFETY: the reservation just made, which nothing else knows of.
             unsafe {
@@ -448,7 +469,7 @@ impl Memory {
         };
         self.arenas.push((n, at));
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.free.extend((0..(arena() / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
         true
     }
 
@@ -1344,7 +1365,7 @@ mod dump {
                 for (n, (_, data)) in copies.iter().enumerate() {
                     // SAFETY: a mapping of an arena's bytes; the copies ran
                     // frames ago.
-                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, arena() as usize) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
@@ -1358,12 +1379,12 @@ mod dump {
             let mut copies = Vec::new();
             for &(n, _) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+                let Some((to, data)) = host.shared_buffer(arena()) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, 0, arena());
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);

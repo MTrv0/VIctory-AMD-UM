@@ -103,6 +103,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
+mod quad_mask_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -124,7 +126,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_COUNTS_AT, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_COUNTS_AT, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -533,6 +535,21 @@ pub struct UserData {
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::no_discard_in(container, || translate_all(container))
+}
+
+/// [`translate`] for draws under the console's quad sample mask
+/// (`ID3D12GraphicsCommandList6::OMSetSampleMaskX` in the console SDK
+/// reference; `d3d12_xs.h`): a pixel program begins by discarding the pixel
+/// whose bit in the user-data dword [`USER_QUAD_MASK`] is clear, from its
+/// position in its 2x2 quad (an `SV_Position` input is added if the program
+/// has none). The console leaves the pixels its mask leaves out uncovered
+/// before the program runs, so they write no depth either: the program never
+/// gets D3D12's forced early depth test (`early_depth`), which would write
+/// depth for the pixels it then discards. Other stages are translated as
+/// [`translate`] does. A translation of its own: the host keys it apart from
+/// the plain one, whose bytes this leaves as they are.
+pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_quad_mask(|| translate(container))
 }
 
 fn translate_all(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -950,6 +967,8 @@ fn emit_program(
         mesh_stride,
     })?;
     let counted = match early {
+        // (a translation for the quad mask is a second one, without it)
+        _ if lower::quad_mask() => None,
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
         EarlyDepth::Off => Some(1),

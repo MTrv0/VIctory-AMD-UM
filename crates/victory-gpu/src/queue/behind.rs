@@ -313,6 +313,7 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
+        let heading = crate::timeline::span("the line: the heads");
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -362,6 +363,7 @@ impl<W: Work> Lane<W> {
             state.running = Some(entry.queue);
             entry
         };
+        heading.end();
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (renderer port #7).
         let mut mark = entry.mark;
@@ -372,6 +374,7 @@ impl<W: Work> Lane<W> {
             self.lock().raise(entry.queue, later);
         }
         if entry.what.folded() {
+            let _unfolding = crate::timeline::span("the line: unfolding");
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
             // is found first).
@@ -384,7 +387,9 @@ impl<W: Work> Lane<W> {
             return true;
         }
         // What follows it in its queue, if that can go with it. (Nobody else
-        // takes anything out, and what comes in goes to the end.)
+        // takes anything out, and what comes in goes to the end.) One span
+        // for all of it, the unfolding of what follows among it.
+        let taking = crate::timeline::span("the line: taking along");
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
@@ -422,6 +427,7 @@ impl<W: Work> Lane<W> {
                 }
             }
         }
+        taking.end();
         if runs > 0 {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));

@@ -157,6 +157,26 @@ pub(super) fn no_discard_in<T>(container: &[u8], f: impl FnOnce() -> T) -> T {
     out
 }
 
+thread_local! {
+    /// Whether a pixel program being translated gets the quad mask's
+    /// preamble ([`with_quad_mask`]).
+    static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with pixel programs given the quad mask's
+/// preamble (`super::translate_quad_masked`).
+pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
+    let before = QUAD_MASK.replace(true);
+    let out = f();
+    QUAD_MASK.set(before);
+    out
+}
+
+/// Whether this thread translates for the quad mask ([`with_quad_mask`]).
+pub(super) fn quad_mask() -> bool {
+    QUAD_MASK.get()
+}
+
 fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;
@@ -1900,8 +1920,11 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         // The console's early depth test, where it asks for one and the
-        // switch is on (`VICTORY_EARLY_DEPTH`).
+        // switch is on (`VICTORY_EARLY_DEPTH`). Not with the quad mask's
+        // discard ([`with_quad_mask`]): the early test would write depth for
+        // the pixels the mask leaves out.
         if let StageIo::Ps { db_shader_control, .. } = &x.native.io
+            && !QUAD_MASK.get()
             && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth())
                 == super::EarlyDepth::Given
         {
@@ -2905,6 +2928,9 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
+        if self.s.pixel && QUAD_MASK.get() {
+            self.quad_mask_preamble();
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -3148,6 +3174,55 @@ impl<'a> Lower<'a> {
             }
         };
         self.load_input(id, col)
+    }
+
+    /// The quad mask's preamble ([`with_quad_mask`]), in the entry block
+    /// before the program: the pixel at render-target position (x, y) is
+    /// discarded unless bit (x & 1) | (y & 1) << 1 of the host's dword
+    /// `USER_QUAD_MASK` is set. The position is the program's own
+    /// `SV_Position`, or one added in the row after its other inputs (as PC
+    /// places the vertex and instance ids). Quads lie on even coordinates.
+    fn quad_mask_preamble(&mut self) {
+        let id = match self.s.inputs.iter().position(|e| e.kind == 3) {
+            Some(id) => id,
+            None => {
+                let row = self.s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+                self.s.inputs.push(SigElement {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    // (noperspective, as the console's own are declared)
+                    interp: 4,
+                    row: Some(row),
+                    col: 0,
+                    cols: 4,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.inputs.len() - 1
+            }
+        };
+        let e = self.s.entry;
+        let one = self.s.m.i32(1);
+        let coord = |s: &mut Self, col: u8| {
+            let Val::I32(bits) = s.load_any_input(id, col) else {
+                unreachable!("an input is a number")
+            };
+            let f = s.s.m.cast(e, Cast::Bitcast, bits, s.s.t.f32);
+            let u = s.s.m.cast(e, Cast::FpToUi, f, s.s.t.i32);
+            s.s.m.bin(e, Bin::And, u, one)
+        };
+        let x = coord(self, 0);
+        let y = coord(self, 1);
+        let y = self.s.m.bin(e, Bin::Shl, y, one);
+        let pixel = self.s.m.bin(e, Bin::Or, x, y);
+        let mask = self.host_word(RootType::Other(super::shader::USER_QUAD_MASK), 0, 0);
+        let bit = self.s.m.bin(e, Bin::LShr, mask, pixel);
+        let bit = self.s.m.bin(e, Bin::And, bit, one);
+        let zero = self.s.m.i32(0);
+        let out = self.s.m.cmp(e, pred::EQ, bit, zero);
+        self.s.op(e, "discard", Attr::NoUnwind, self.s.t.void, 82, &[out]);
     }
 
     /// A component of a compute thread or group id, read in the entry block.

@@ -72,6 +72,13 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xmem::module());
+    // `VICTORY_LAZY_COMMIT=1`: the title's host calls that hand its memory
+    // to the kernel commit it first (after every other module: none of
+    // theirs is taken over).
+    #[cfg(windows)]
+    if xmem::lazy::on() {
+        all.push(xmem::lazy::module());
+    }
     #[cfg(windows)]
     all.push(xsystem::module());
     #[cfg(windows)]

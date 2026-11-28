@@ -179,7 +179,7 @@ pub(crate) fn on() -> bool {
 /// band). Checked before the program's tables are looked at.
 pub(crate) fn follows(role: Role) -> bool {
     match role {
-        Role::Miss => specular().is_some() && !crate::pipeline::builder_runs(),
+        Role::Miss => specular().is_some() && !builder_set() && !crate::pipeline::builder_runs(),
         Role::Radiance => set() != Set::Off || specular().is_some(),
         Role::Resolve | Role::Air => set() != Set::Off,
     }
@@ -201,6 +201,16 @@ fn parse_specular(set: &str) -> Option<Specular> {
     let share = parts.next().flatten().filter(|v| *v > 0.0)?;
     let sky = parts.next().flatten().map_or(0.0, |v| v.clamp(0.0, 1.0));
     Some(Specular { share, sky })
+}
+
+/// Whether `VICTORY_BVH_BUILDER=1` is set (read once). The stand-in for
+/// reflections never runs then: `builder_runs` is false before the title's
+/// first builder pipeline exists and in the two frames after a stage could
+/// not be bound, and in those frames it put its estimate over the title's
+/// traced reflections.
+fn builder_set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
 }
 
 fn specular() -> Option<Specular> {
@@ -822,7 +832,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // share of the title's sky kept); the keep runs for either stand-in.
     // Reflections only while the title's rays find nothing.
     let (level, constant) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(_)) if crate::pipeline::builder_runs() => return false,
+        (Role::Miss, _, Some(_)) if builder_set() || crate::pipeline::builder_runs() => return false,
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),

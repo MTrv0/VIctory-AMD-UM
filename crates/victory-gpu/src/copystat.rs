@@ -874,13 +874,19 @@ fn log_memory() {
         }
     }
     let kept = crate::pipeline::kept();
+    let gone = crate::pipeline::let_go();
     tracing::info!(
-        "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
+        "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations' host code \
+         {:.0} MB in memory (let go since the start: containers {:.0} MB, host code {:.0} MB; read back: \
+         containers {:.0} MB, host code {:.0} MB); the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
         kept[0],
         mb(kept[1]),
         kept[2],
         mb(kept[3]),
+        mb(gone[0]),
+        mb(gone[1]),
+        mb(gone[2]),
+        mb(gone[3]),
         mb(kept[4]),
         mb(kept[5]),
     );
@@ -910,7 +916,37 @@ fn log_memory() {
     );
     {
         let [textures, staging] = pool;
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        // Each pool's blocks: how many of what size, the MB free in them
+        // (resting pieces apart), by how full, freed since the start, and
+        // pieces cut from blocks not ripe (0 is right).
+        let census = crate::pool::census();
+        let [t, s] = census.map(|c| {
+            format!(
+                "{} blocks of {} MiB ({} empty), {:.0} MB free in them and {:.0} MB resting, {} / {} / {} under 25 % / 25-75 % / \
+                 over 75 % used, {} let go since the start, placed in the {}, {} pieces cut from blocks not ripe",
+                c.blocks,
+                c.block >> 20,
+                c.empty,
+                mb(c.free),
+                mb(c.resting),
+                c.by_use[0],
+                c.by_use[1],
+                c.by_use[2],
+                c.freed,
+                if c.fullest { "fullest" } else { "first by number" },
+                c.unripe,
+            )
+        });
+        let (room_rule, counted, counted_bytes, too_big, too_big_bytes) = crate::pool::rules();
+        tracing::info!(
+            "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
+             textures (VICTORY_TEXTURE_BLOCK_MB, VICTORY_TEXTURE_PLACE): {t}; {too_big} too big for one made alone since the start \
+             {:.0} MB; staging (VICTORY_STAGING_BLOCK_MB, VICTORY_STAGING_PLACE): {s}; looks of the sweep that counted the room in \
+             them as used while commit was short (VICTORY_TEXTURE_ROOM_COMMIT={}): {counted}, the last {:.0} MB",
+            mb(too_big_bytes),
+            u8::from(room_rule),
+            mb(counted_bytes),
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

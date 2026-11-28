@@ -1817,6 +1817,18 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Whether a table entry names `resource` (its address, never read
+/// through), or a slot waits for its host copy: for
+/// `crate::resource::placed_let_go`, which frees a placed resource only
+/// when neither does. (An entry freed through a view's other resource may
+/// still be listed: then it says yes, which only keeps the resource.)
+#[cfg(windows)]
+pub(crate) fn names(resource: usize) -> bool {
+    // (One lock at a time.)
+    let waits = WAITING.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&resource);
+    waits || views_read().by_resource.contains_key(&resource)
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]

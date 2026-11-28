@@ -535,13 +535,22 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    // (`VICTORY_LAZY_COMMIT`: reserved pages of the destination too.)
+    super::xmem::commit_range(buffer as usize, len as usize);
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
-    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-        file, buffer, len, read, overlapped,
-    );
+    let real = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+    let mut done = real(file, buffer, len, read, overlapped);
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
-    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let mut error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    if done == 0
+        && error == windows_sys::Win32::Foundation::ERROR_NOACCESS
+        && super::xmem::lazy::retry(buffer as usize, len as usize)
+    {
+        done = real(file, buffer, len, read, overlapped);
+        // SAFETY: as above.
+        error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.
@@ -570,6 +579,7 @@ pub extern "system" fn ReadFile(
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
+    super::xmem::commit_range(buffer as usize, size.saturating_mul(count));
     let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,

@@ -690,8 +690,9 @@ impl Host {
     }
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
-        let mut spent = crate::timeline::span("steps on the card: chosen");
+        let mut spent = crate::timeline::span("steps on the card: chosen: what they do");
         let (does, steps) = does_of(written, runs);
+        spent.next("steps on the card: chosen: the plan");
         let by_order = placed_order();
         let chosen = plan(&does, stage(), by_order, &mut None);
         if does.iter().any(|d| matches!(d, Does::Placed { .. })) {

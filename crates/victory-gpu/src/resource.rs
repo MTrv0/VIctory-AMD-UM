@@ -2034,8 +2034,12 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let k = if map.contains_key(&(address, key)) { (address, key) } else { (address, *desc) };
+    let found = map.get_mut(&k)?;
+    // Handed out: not freed for a while ([`placed_let_go`]).
+    found.1 = crate::host::moment();
+    Some(found.0 as This)
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2290,7 +2294,9 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            // (`VICTORY_TEXTURE_ROOM_COMMIT=1`, while commit is short: the
+            // holes in our blocks count as used, but for the empty blocks kept.)
+            let used = used.saturating_sub(crate::pool::sweep_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep(budget, used)
@@ -2372,6 +2378,10 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            // (Its key read here, where the table of textures keeps it alive.)
+            if r.host.placed.load(Relaxed) {
+                placed_idle(placed_key(r), at);
+            }
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2393,6 +2403,10 @@ pub(crate) fn let_go_idle() {
     // `VICTORY_SLOT_EVICT=1` (from the VIctory-NVIDIA line); without it,
     // nothing but one cached look at the switch.
     slot_evict(memory, idle_ms, IDLE_FRAMES);
+    // Placed resources whose host copy went long ago (`VICTORY_PLACED_LET_GO=1`),
+    // and the line of their counts. With no lock held: freeing one takes the
+    // table of textures (`Drop for Resource`).
+    placed_let_go();
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2933,7 +2947,7 @@ impl Drop for HostTexture {
 }
 
 /// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory line.
+/// (released only with `VICTORY_PLACED_LET_GO=1`), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
@@ -3090,6 +3104,9 @@ fn host_texture_as(
         });
         return Some(t);
     }
+    // Too big for a block made smaller (`VICTORY_TEXTURE_BLOCK_MB`): made
+    // here, and shown as a piece of a block is ([`crate::pool::made_alone`]).
+    let too_big = crate::pool::take_too_big();
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
@@ -3139,6 +3156,9 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        if too_big {
+            crate::pool::made_alone(t);
+        }
     }
     texture
 }
@@ -3533,12 +3553,325 @@ pub(crate) extern "system" fn create_at_address(
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
-/// The resource is kept for the run (views and lists name its address);
-/// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
+/// The resource is kept (views and lists name its address); its host
+/// texture is let go when nothing names it any more ([`let_go_idle`]) and
+/// made again on the next use. With `VICTORY_PLACED_LET_GO=1` the resource
+/// itself goes too, long after its host copy did ([`placed_let_go`]).
+/// The value: the resource, and when it was last handed out of this table
+/// (`crate::host::moment`, written under the table's lock).
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), (usize, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether a placed resource whose host copy was let go long ago, that
+/// nothing names, is freed ([`placed_let_go`]). On by default
+/// (on; `VICTORY_PLACED_LET_GO=0`: kept for the run. Run `placed`, 31 minutes of walking with it on: 416,918 freed, 3,504 of them made again within 10 s, 65,000-86,000 alive throughout, no fault seen.)
+#[cfg(windows)]
+fn placed_let_go_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_LET_GO").is_none_or(|v| v != "0"))
+}
+
+/// How long a placed resource must go without its host copy, and without
+/// being handed out of [`PLACED_TEXTURES`], before it is freed; and the
+/// frames that must pass as well.
+#[cfg(windows)]
+const PLACED_IDLE_MS: u64 = 120_000;
+#[cfg(windows)]
+const PLACED_IDLE_FRAMES: u64 = 60;
+
+/// A placed resource made again this soon after it was freed counts as
+/// made again early ([`PLACED_COUNTS`]).
+#[cfg(windows)]
+const PLACED_BACK_MS: u64 = 10_000;
+
+/// Placed resources whose host copy was let go, to be looked at once
+/// [`PLACED_IDLE_MS`] have passed: when (`crate::host::moment`), their key
+/// in [`PLACED_TEXTURES`] and the resource. Nothing here is read through
+/// the pointer before the table says it still holds it under that key.
+#[cfg(windows)]
+type PlacedIdle = (u64, (u64, [u32; 14]), usize);
+#[cfg(windows)]
+static PLACED_IDLE: std::sync::Mutex<std::collections::VecDeque<PlacedIdle>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Keys of placed resources freed in the last [`PLACED_BACK_MS`], with
+/// when (`crate::host::now_ms`): oldest first, and by key (the newest).
+#[cfg(windows)]
+type PlacedFreed = (
+    std::collections::VecDeque<(u64, (u64, [u32; 14]))>,
+    std::collections::BTreeMap<(u64, [u32; 14]), u64>,
+);
+#[cfg(windows)]
+static PLACED_FREED: std::sync::Mutex<PlacedFreed> =
+    std::sync::Mutex::new((std::collections::VecDeque::new(), std::collections::BTreeMap::new()));
+
+/// Since the start: placed resources alive (in [`PLACED_TEXTURES`]),
+/// freed, made again within [`PLACED_BACK_MS`] of being freed, and kept
+/// though taken out of the table because something named them meanwhile.
+#[cfg(windows)]
+static PLACED_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The key of placed resource `r` in [`PLACED_TEXTURES`]: its memory and
+/// the words of the description it was made from ([`texture_at`]), built
+/// from the fields (words 1 and 13 are the layout's padding, 0 in the
+/// key). `None` with `VICTORY_PLACED_FILLER=1`, whose keys keep what the
+/// title left in the padding: not known here.
+#[cfg(windows)]
+fn placed_key(r: &Resource) -> Option<(u64, [u32; 14])> {
+    if placed_filler_kept() {
+        return None;
+    }
+    let d = &r.desc;
+    let words = [
+        d.dimension,
+        0,
+        d.alignment as u32,
+        (d.alignment >> 32) as u32,
+        d.width as u32,
+        (d.width >> 32) as u32,
+        d.height,
+        u32::from(d.depth_or_array_size) | u32::from(d.mip_levels) << 16,
+        d.format,
+        d.sample_count,
+        d.sample_quality,
+        d.layout,
+        d.flags,
+        0,
+    ];
+    Some((r.data() as u64, words))
+}
+
+/// `VICTORY_PLACED_FILLER=1`: the padding words of a placed texture's
+/// description stay in its key ([`texture_at`]).
+#[cfg(windows)]
+fn placed_filler_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1"))
+}
+
+/// Notes placed resource `at` (key `key`), whose host copy was just let
+/// go, for [`placed_let_go`] (with `VICTORY_PLACED_LET_GO=1` only).
+#[cfg(windows)]
+fn placed_idle(key: Option<(u64, [u32; 14])>, at: usize) {
+    if let Some(key) = key
+        && placed_let_go_on()
+    {
+        PLACED_IDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((crate::host::moment(), key, at));
+    }
+}
+
+/// `VICTORY_PLACED_LET_GO=1`: frees the placed resources ([`texture_at`])
+/// whose host copy was let go [`PLACED_IDLE_MS`] ago and that nothing
+/// names. Called by [`let_go_idle`] once a second with no lock held; it
+/// looks only at the textures let go that long ago ([`PLACED_IDLE`]), not
+/// at every one ever made.
+///
+/// The rule. A placed resource is a box of ours that the title never sees
+/// (the title names the memory and a description, never the resource): its
+/// one reference is the table's. It is freed when, all at once:
+/// 1. the table still holds it under its key (checked under the table's
+///    lock before it is read through the pointer: only this function
+///    frees placed resources, after taking them out of the table);
+/// 2. nothing took it out of the table ([`texture_at`], [`placed_known`],
+///    [`texture_at_made`], [`placed_within`], each under the lock) for
+///    [`PLACED_IDLE_MS`] and [`PLACED_IDLE_FRAMES`]: a pointer handed out
+///    is used by the call that asked for it, and every holder that keeps
+///    one longer is one of those below;
+/// 3. it has no host copy, and has not had one since its copy was let go
+///    that long ago: the sweep let it go only when no list and no slot held
+///    the copy (`Arc` count 1, COM count 1), and a list or a slot that
+///    names the texture after that makes the copy again ([`hosted`]), which
+///    stamps `used` and takes it off this path;
+/// 4. its reference count is 1 (the table's): nobody added one;
+/// 5. no descriptor table entry names it and no slot waits for its copy
+///    (`crate::descriptor::names`), and the host never copied into it
+///    (`crate::texture::host_wrote`) - checked before and again after it is
+///    taken out of the table; if something names it after, it goes back
+///    into the table (or, if a new resource took its key meanwhile, is kept
+///    and counted).
+///
+/// Its going then forgets it everywhere a title texture's release does
+/// (`Drop for Resource`: the table of textures, `TARGETS_AT`, `texback`,
+/// `texlate`, staging, descriptor entries and waits). Holders that keep the
+/// pointer as a key only (a list's `first_use` set, `PreludeUpload`'s key,
+/// `MADE_LATE`) never read through it; they live as long as their list.
+///
+/// What this does NOT prove, and why it is off by default: that no thread
+/// holds a pointer it was handed more than [`PLACED_IDLE_MS`] ago (a call
+/// stalled that long), and that no list stays open that long holding one
+/// as a key (its `first_use` set could then match a new resource made at
+/// the same address, and skip that one's upload in that list). Neither is
+/// expected; neither is excluded by a count.
+#[cfg(windows)]
+fn placed_let_go() {
+    // One at a time (several threads submit).
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_one) = ONE.try_lock() else {
+        return;
+    };
+    placed_counts_line();
+    if !placed_let_go_on() {
+        return;
+    }
+    // Keys freed more than PLACED_BACK_MS ago are forgotten.
+    {
+        let now = crate::host::now_ms();
+        let mut freed = PLACED_FREED.lock().unwrap_or_else(|e| e.into_inner());
+        let (order, by_key) = &mut *freed;
+        while let Some(&(at, key)) = order.front()
+            && now.saturating_sub(at) > PLACED_BACK_MS
+        {
+            order.pop_front();
+            if by_key.get(&key) == Some(&at) {
+                by_key.remove(&key);
+            }
+        }
+    }
+    let due: Vec<PlacedIdle> = {
+        let mut idle = PLACED_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = idle
+            .iter()
+            .take_while(|(at, ..)| crate::host::long_ago(*at, PLACED_IDLE_MS, PLACED_IDLE_FRAMES))
+            .count();
+        idle.drain(..n).collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    let mut again = Vec::new();
+    for (when, key, at) in due {
+        match placed_free(key, at, PLACED_IDLE_MS, PLACED_IDLE_FRAMES) {
+            Placed::Freed | Placed::Done => {}
+            Placed::Later => again.push((crate::host::moment().max(when), key, at)),
+        }
+    }
+    if !again.is_empty() {
+        PLACED_IDLE.lock().unwrap_or_else(|e| e.into_inner()).extend(again);
+    }
+}
+
+/// What [`placed_free`] did with one placed resource.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum Placed {
+    /// Freed.
+    Freed,
+    /// Not freed, and not to be looked at again from here: it is not in the
+    /// table any more, or has a host copy again (it comes back here when
+    /// that is let go).
+    Done,
+    /// Not freed now: something named it lately; looked at again later.
+    Later,
+}
+
+/// Whether anything but the table names placed resource `at`, by its
+/// address only (never read through): a descriptor entry, a slot waiting
+/// for its copy, a host copy into it.
+#[cfg(windows)]
+fn placed_named(at: usize) -> bool {
+    crate::descriptor::names(at) || crate::texture::host_wrote(at)
+}
+
+/// Frees placed resource `at`, under `key` in [`PLACED_TEXTURES`], if the
+/// rule of [`placed_let_go`] allows; not handed out for `ms` and `frames`
+/// ([`PLACED_IDLE_MS`] and [`PLACED_IDLE_FRAMES`] but in tests).
+#[cfg(windows)]
+fn placed_free(key: (u64, [u32; 14]), at: usize, ms: u64, frames: u64) -> Placed {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (By its address only: nothing is read through it yet.)
+    if placed_named(at) {
+        return Placed::Later;
+    }
+    {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&(found, asked)) = map.get(&key) else {
+            return Placed::Done;
+        };
+        if found != at {
+            return Placed::Done;
+        }
+        if !crate::host::long_ago(asked, ms, frames) {
+            return Placed::Later;
+        }
+        // SAFETY: in the table under its key (see above): alive, and only
+        // freed here after leaving the table, under this lock.
+        let r = unsafe { &*(at as *const Resource) };
+        // (The texture's lock only tried, never waited for, while the
+        // table's is held: `hosted` takes other locks under the texture's,
+        // and no order between them and the table's is promised. Held
+        // elsewhere: someone is using it.)
+        let made = match r.host.made.try_lock() {
+            Ok(made) => made,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Placed::Later,
+        };
+        if made.is_some() {
+            return Placed::Done;
+        }
+        if r.host.used.load(Relaxed) != 0
+            || !r.host.gone.load(Relaxed)
+            || !r.host.placed.load(Relaxed)
+            || crate::object::references(at as This) != 1
+        {
+            return Placed::Later;
+        }
+        drop(made);
+        map.remove(&key);
+    }
+    // Out of the table: nothing hands it out any more. Named meanwhile (a
+    // look that began before): back, or kept if its key has a new one.
+    if placed_named(at) {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let std::collections::btree_map::Entry::Vacant(v) = map.entry(key) {
+            v.insert((at, crate::host::moment()));
+            return Placed::Later;
+        }
+        PLACED_COUNTS[3].fetch_add(1, Relaxed);
+        PLACED_COUNTS[0].fetch_sub(1, Relaxed);
+        return Placed::Done;
+    }
+    {
+        let now = crate::host::now_ms();
+        let mut freed = PLACED_FREED.lock().unwrap_or_else(|e| e.into_inner());
+        freed.0.push_back((now, key));
+        freed.1.insert(key, now);
+    }
+    PLACED_COUNTS[0].fetch_sub(1, Relaxed);
+    PLACED_COUNTS[1].fetch_add(1, Relaxed);
+    // The table's reference, the last: `Drop for Resource` forgets it
+    // everywhere a title texture's release does. No lock is held here.
+    resource_release(at as This);
+    Placed::Freed
+}
+
+/// Every 30 s while they change: placed resources alive, freed and made
+/// again early since the start.
+#[cfg(windows)]
+fn placed_counts_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<(Option<std::time::Instant>, [u64; 4])> = std::sync::Mutex::new((None, [0; 4]));
+    let now: [u64; 4] = std::array::from_fn(|i| PLACED_COUNTS[i].load(Relaxed));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0.is_some_and(|t| t.elapsed().as_secs() < 30) || last.1 == now {
+        return;
+    }
+    *last = (Some(std::time::Instant::now()), now);
+    drop(last);
+    let waiting = PLACED_IDLE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "placed resources: {} alive, {} freed since the start (VICTORY_PLACED_LET_GO={}), {} of them made again within 10 s, {} kept though named after leaving the table; {} let go of their host copy and waiting",
+        now[0],
+        now[1],
+        u8::from(placed_let_go_on()),
+        now[2],
+        now[3],
+        waiting
+    );
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
@@ -3612,9 +3945,12 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let k = if map.contains_key(&(address, key)) { (address, key) } else { (address, *desc) };
+    let found = map.get_mut(&k)?;
+    // Handed out: not freed for a while ([`placed_let_go`]).
+    found.1 = crate::host::moment();
+    Some(found.0 as This)
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3634,10 +3970,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // them each got a resource and a host copy of their own, on a card
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let raw = *desc;
     let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+    if !placed_filler_kept() {
         key[1] = 0;
         key[13] = 0;
     }
@@ -3645,7 +3980,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
-    if raw != key {
+    // (`VICTORY_PLACED_TWINS=1` only: the set of every address and
+    // description asked is never emptied, 100,000 entries in 5 minutes of
+    // walking, and all it gives is that count.)
+    static COUNT_TWINS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if raw != key && *COUNT_TWINS.get_or_init(|| std::env::var_os("VICTORY_PLACED_TWINS").is_some_and(|v| v == "1")) {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
@@ -3659,8 +3998,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+    if let Some(found) = map.get_mut(&(address, *desc)) {
+        // Handed out: not freed for a while ([`placed_let_go`]).
+        let now = crate::host::moment();
+        if found.1 != now {
+            found.1 = now;
+        }
+        return Some(found.0 as This);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3680,7 +4024,19 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
+    map.insert((address, *desc), (out as usize, crate::host::moment()));
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        PLACED_COUNTS[0].fetch_add(1, Relaxed);
+        // Freed a moment ago and asked for again: the rule was too eager.
+        if placed_let_go_on() {
+            let now = crate::host::now_ms();
+            let freed = PLACED_FREED.lock().unwrap_or_else(|e| e.into_inner());
+            if freed.1.get(&(address, *desc)).is_some_and(|&at| now.saturating_sub(at) <= PLACED_BACK_MS) {
+                PLACED_COUNTS[2].fetch_add(1, Relaxed);
+            }
+        }
+    }
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     resource(out)
@@ -5389,6 +5745,100 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
     }
+
+    /// A placed texture's memory of our own (never freed: a test's).
+    #[cfg(windows)]
+    fn placed_memory(desc: &[u32; 14]) -> u64 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let whole = placed_bytes(desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        at as u64
+    }
+
+    /// `VICTORY_PLACED_LET_GO`'s rule: a placed resource something holds
+    /// (asked for lately, a reference of its own) stays; without holders,
+    /// its host copy gone and idle, it goes; one asked for again is made
+    /// again and is a working resource.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_resource_goes_only_without_holders() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // 256x256 BC7, nine levels; the padding words (1, 13) as a title
+        // leaves them: not part of the key.
+        let mut desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let at = placed_memory(&desc);
+        desc[1] = 0xdead;
+        desc[13] = 0xbeef;
+        let texture = texture_at(at, &desc).unwrap();
+        let mut blank = desc;
+        blank[1] = 0;
+        blank[13] = 0;
+        let key = placed_key(resource(texture)).unwrap();
+        assert_eq!(key, (at, blank));
+        let this = texture as usize;
+        // Its host copy was never made: not let go, so not freed.
+        assert_eq!(placed_free(key, this, 0, 0), Placed::Later);
+        // As the sweep leaves one whose host copy it let go.
+        resource(texture).host.gone.store(true, Relaxed);
+        // Handed out a moment ago: stays.
+        assert_eq!(placed_free(key, this, 60_000, 0), Placed::Later);
+        // A reference of someone else's: stays.
+        crate::object::add_ref(texture);
+        assert_eq!(placed_free(key, this, 0, 0), Placed::Later);
+        crate::object::release(texture);
+        // Still the table's, and still a working resource.
+        assert_eq!(placed_known(at, &desc), Some(texture));
+        assert_eq!(texture_kind(texture), Some((256, 256, 98)));
+        // Nothing holds it: it goes, and leaves the table.
+        let freed = PLACED_COUNTS[1].load(Relaxed);
+        assert_eq!(placed_free(key, this, 0, 0), Placed::Freed);
+        assert!(PLACED_COUNTS[1].load(Relaxed) > freed);
+        assert!(placed_known(at, &desc).is_none());
+        assert!(PLACED_FREED.lock().unwrap().1.contains_key(&key));
+        // Found again in the queue: nothing is read through the pointer.
+        assert_eq!(placed_free(key, this, 0, 0), Placed::Done);
+        // Asked for again: made again, a working resource.
+        let again = texture_at(at, &desc).unwrap();
+        assert_eq!(texture_memory(again).map(|(p, _)| p as u64), Some(at));
+        assert_eq!(texture_kind(again), Some((256, 256, 98)));
+        assert_eq!(placed_known(at, &blank), Some(again));
+    }
+
+    /// With a host: a placed resource whose host copy is alive stays; once
+    /// the copy is let go (as the sweep does) it goes; asked for again, its
+    /// host copy is made again.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_resource_with_a_host_copy_stays() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let at = placed_memory(&desc);
+        let texture = texture_at(at, &desc).unwrap();
+        let key = placed_key(resource(texture)).unwrap();
+        let this = texture as usize;
+        let copy = host_copy(texture).unwrap();
+        resource(texture).host.gone.store(true, Relaxed);
+        assert_eq!(placed_free(key, this, 0, 0), Placed::Done);
+        // Let go as `let_go_idle` does.
+        {
+            let r = resource(texture);
+            let mut made = r.host.made.lock().unwrap();
+            crate::texture::unstage(texture);
+            r.host.used.store(0, Relaxed);
+            drop(made.take());
+        }
+        drop(copy);
+        assert_eq!(placed_free(key, this, 0, 0), Placed::Freed);
+        let again = texture_at(at, &desc).unwrap();
+        let copy = host_copy(again).unwrap();
+        // SAFETY: a live texture.
+        assert_eq!(unsafe { copy.texture.GetDesc() }.Width, 64);
+    }
 }
 
 /// Diagnostics: the textures the title placed in `[at, at + bytes)` other
@@ -5397,11 +5847,16 @@ float4 lit() : SV_Target { return 1.0; }
 #[cfg(windows)]
 pub(crate) fn placed_within(at: u64, bytes: u64, not: usize) -> Vec<(u64, [u32; 14], usize, bool)> {
     let found: Vec<(u64, [u32; 14], usize)> = {
-        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        map.range((at, [0u32; 14])..(at.saturating_add(bytes), [0u32; 14]))
-            .filter(|(_, r)| **r != not)
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        // Handed out: not freed for a while (`placed_let_go`).
+        let now = crate::host::moment();
+        map.range_mut((at, [0u32; 14])..(at.saturating_add(bytes), [0u32; 14]))
+            .filter(|(_, r)| r.0 != not)
             .take(8)
-            .map(|((address, desc), r)| (*address, *desc, *r))
+            .map(|((address, desc), r)| {
+                r.1 = now;
+                (*address, *desc, r.0)
+            })
             .collect()
     };
     found.into_iter().map(|(a, d, r)| (a, d, r, made_copy(r as This).is_some())).collect()

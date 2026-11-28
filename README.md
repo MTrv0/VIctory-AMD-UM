@@ -100,9 +100,12 @@ What is known to be wrong:
   black patches on shaded walls; `-RayTracing` therefore keeps the traced light
   within a band of the stand-in's estimate (`VICTORY_AMBIENT_RT=0.7,1.5`), which
   covers it and does not mend it. White specks show indoors.
-- **Some vehicles are wrong in full sun too:** a body or a box painted black
-  where it has a colour, and panels missing (doors, a hood). Seen on a van, a
-  pickup and a utility truck; not understood yet.
+- ~~Some vehicles are wrong in full sun too: a body or a box painted black
+  where it has a colour, and panels missing (doors, a hood).~~ **Fixed
+  2026-11-28:** their paint programs read buffers bound a few hundred bytes
+  before a 4 MiB line of our copies of title memory, and read zeros past it;
+  such views now get a window over the line (`VICTORY_ROOT_REACH_KB`, 256).
+  Three runs since, 40 minutes in all, without one.
 - Black triangles hang from the open rear doors of some vans.
 - A few black surfaces are still seen now and then; most are gone (see above).
 - **Memory is tight on 32 GB:** 0.2 to 1.3 GB of commit is left in play, and a
@@ -226,10 +229,72 @@ The lines that say most, each printed every few seconds:
 A log holds the paths of your folders (your user name among them) and the
 names of the title's shaders, no game data. Look through it before you post it.
 
-For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
-`VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
-`amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
-`Kits/FidelityFX/signedbin`. [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
+### FSR 4 upscaling and frame generation
+
+Both use AMD's own PC libraries, which are not in this repository. To set
+them up:
+
+1. **Download two files from AMD's GitHub**, from the folder
+   [`Kits/FidelityFX/signedbin` of the FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin):
+   - `amd_fidelityfx_upscaler_dx12.dll` (57,664,272 bytes; FSR 4.1.2): for
+     `-Fsr4K` and for frame generation.
+   - `amd_fidelityfx_framegeneration_dx12.dll` (29,679,376 bytes): for
+     `-FrameGen` only.
+
+   Open each file's page there and use "Download raw file". Take them from
+   AMD's repository, not from a DLL collection site: a file named
+   `amd_fidelityfx_dx12.dll` (one file for everything, the older API) is NOT
+   what is loaded here, whoever signed it.
+2. **Check them** (optional, a minute): in PowerShell,
+   `Get-AuthenticodeSignature <file>` must say `Valid` with the signer
+   `Advanced Micro Devices`.
+3. **Put both in one folder outside this repository**, for example
+   `C:\victory-data\fidelityfx-2.4.0`. Do not rename them. Nothing else has to
+   be in the folder; the loader library of the SDK is not needed.
+4. **Name the folder** in `victory.toml`:
+
+   ```toml
+   [paths]
+   fidelityfx_dir = 'C:\victory-data\fidelityfx-2.4.0'
+   ```
+
+   or set the environment variable `VICTORY_FIDELITYFX_DIR` to it (it wins
+   over the file).
+5. **Run:**
+
+   ```powershell
+   scripts\play.ps1 -Exe <path> -Fsr4K quality      # the upscaler alone
+   scripts\play.ps1 -Exe <path> -FrameGen           # frame generation (and the upscaler at quality)
+   ```
+
+If the run ends in its first second with `no amd_fidelityfx_upscaler_dx12.dll
+there`, the folder named is not the one the files are in (the message says
+which folder was looked in).
+
+**Frame generation** (`-FrameGen`, the diagnostics build only) is AMD's
+FidelityFX frame generation on the host: the title asks for none. It takes
+the depth and the motion vectors of the title's own FSR upscale and presents
+through AMD's proxy swap chain, which puts one generated frame between two
+real ones. The log says `FidelityFX frame generation: ...` when it starts and
+counts the generated frames every 300 presents. What to know:
+
+- It needs `-Fsr4K` (it turns `quality` on if you name none) and an RGBA8
+  swap chain, which is what this fork presents with.
+- It turns `VICTORY_THIN` off, so the real frames underneath are slower than
+  without it. One run on the machine above: 74.7 ms a real frame at 7,700
+  draws with frame generation (so about 27 frames a second shown), against 47
+  to 57 ms without. Measured once; not a comparison on one route.
+- The real rate here is far below what the technique is meant for: expect
+  artefacts in fast motion and about one real frame more of delay to your
+  input.
+- Switches: `VICTORY_FG_UI_LAYER=0` (the title's UI layer is not handed to
+  the proxy on its own: only the frame as it is before the UI),
+  `VICTORY_FG_FENCE_WAIT=1` (the proxy's threads wait on fence events instead
+  of spinning; not measured), `VICTORY_FG_SENT_AHEAD=1` (its presents sent
+  ahead as the others are).
+
+Frame generation was brought to this project by **hashcat**, who ported
+**SlaktarnVI**'s implementation of it.
 
 `scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
 the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
@@ -308,6 +373,9 @@ here.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
 - **trustno1-coder/VIctory-NVIDIA**: the prelude pool, the card budget, slot
   eviction and other ports named in the commits.
+- **hashcat**: AMD FidelityFX frame generation on the host's upscaled frames
+  (`-FrameGen`), got working on this project by porting **SlaktarnVI**'s
+  implementation of frame generation.
 - **ral-gamer**: the title's physical memory in sections, and the trace of the
   Windows worker that showed why it is needed.
 - **[skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack)**:

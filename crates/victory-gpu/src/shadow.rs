@@ -1947,6 +1947,7 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    leads_lines();
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -5595,7 +5596,124 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// As [`find`] with no length, for a root view a shader only reads (a root
+/// constant buffer or shader resource view): outside buffer objects, with
+/// `VICTORY_ROOT_REACH_MB=<n>` ([`root_reach`]), an address that has less
+/// than n MiB left in its 4 MiB cell gets a window that runs on through the
+/// next cell(s), so that a read past the cell's line reads the title's next
+/// bytes, as on the console, where memory is one. Root unordered views keep
+/// [`find`]: what shaders write goes back from the copy they wrote.
+pub(crate) fn find_root(address: u64) -> Option<Arc<Shadow>> {
+    lookup_reaching(address, 1, false, root_reach())
+}
+
+/// Since the start: root views bound to a window outside buffer objects, by
+/// kind (constant buffer, shader resource, unordered; of graphics, then of
+/// compute) and by the bytes left from the bound address to the window's
+/// end: under 64 KiB, under 1 MiB, more; and of all of them, those whose
+/// window runs past their 4 MiB cell's line ([`find_root`]). A shader that
+/// reads past a window's end reads zeros (a one-view table) or host memory
+/// (a root descriptor) where the console reads the title's next bytes.
+static ROOT_LEFT: [[AtomicU64; 4]; 6] = [const { [const { AtomicU64::new(0) }; 4] }; 6];
+
+/// Root views told in the log with their programs (under 64 KiB left).
+static ROOT_TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a root view of `kind` (0 constant buffer, 1 shader resource, 2
+/// unordered; plus 3 for compute) bound at `address` to `shadow`, if that is
+/// a window outside buffer objects ([`ROOT_LEFT`]). The bytes left, if the
+/// bind is one of the first 32 with under 64 KiB left: to be told with the
+/// pipeline's programs. Atomics only.
+/// `VICTORY_LEADS=1`: the counts taken at every root bind and masked draw
+/// (they named the vehicles' fault and the sample masks' draws; shared
+/// counters written by every recording thread, so off unless asked).
+pub(crate) fn leads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEADS").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn root_window(shadow: &Shadow, address: u64, kind: usize) -> Option<u64> {
+    if !shadow.window || !leads() {
+        return None;
+    }
+    let left = shadow.left(address);
+    let bucket = if left < 64 << 10 {
+        0
+    } else if left < 1 << 20 {
+        1
+    } else {
+        2
+    };
+    let counts = ROOT_LEFT.get(kind)?;
+    counts[bucket].fetch_add(1, Ordering::Relaxed);
+    let line = (address | (WINDOW - 1)).saturating_add(1);
+    if address.saturating_add(left) > line {
+        counts[3].fetch_add(1, Ordering::Relaxed);
+    }
+    (bucket == 0 && ROOT_TOLD.load(Ordering::Relaxed) < 32 && ROOT_TOLD.fetch_add(1, Ordering::Relaxed) < 32).then_some(left)
+}
+
+/// Every 10 s while they change: [`ROOT_LEFT`], and the lines of the other
+/// picture leads (`crate::descriptor::host::null_views_line`,
+/// `crate::list::sample_mask_line`). From the thread that writes the frame
+/// lines, once a second.
+fn leads_lines() {
+    static LAST: Mutex<Option<(std::time::Instant, [u64; 24])>> = Mutex::new(None);
+    let mut now = [0u64; 24];
+    for (k, counts) in ROOT_LEFT.iter().enumerate() {
+        for (b, c) in counts.iter().enumerate() {
+            now[k * 4 + b] = c.load(Ordering::Relaxed);
+        }
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(10));
+        if due && last.as_ref().is_none_or(|(_, was)| *was != now) && now.iter().any(|&n| n > 0) {
+            *last = Some((std::time::Instant::now(), now));
+            let kinds = ["graphics CBV", "graphics SRV", "graphics UAV", "compute CBV", "compute SRV", "compute UAV"];
+            let parts: Vec<String> = kinds
+                .iter()
+                .enumerate()
+                .map(|(k, name)| format!("{name} {}/{}/{} ({} past the line)", now[k * 4], now[k * 4 + 1], now[k * 4 + 2], now[k * 4 + 3]))
+                .collect();
+            tracing::info!(
+                "root views bound to windows outside buffers, since the start, by the bytes left to the window's end \
+                 (under 64 KiB / under 1 MiB / more): {}; VICTORY_ROOT_REACH_KB={} (a window over the 4 MiB cell's \
+                 line for the root views that have less left to it)",
+                parts.join(", "),
+                root_reach() >> 10
+            );
+        }
+    }
+    crate::descriptor::host::null_views_line();
+    crate::list::sample_mask_line();
+}
+
+/// `VICTORY_ROOT_REACH_KB=<n>` in bytes (256 unset; to whole 64 KiB, at most
+/// the cell; 0: a root view outside buffer objects reads to its 4 MiB
+/// cell's end and zeros past it, as before). A root view with less than
+/// that left to its cell's line is bound to a window of twice that over the
+/// line ([`ask_window`]). `VICTORY_ROOT_REACH_MB` is the same in MiB.
+///
+/// Run `reach` (1 MiB, then as whole cells): the vehicles' paint and panels
+/// were right, where every run before had some black or gone; their paint
+/// programs bind root views with 560 bytes to 51 KB left to the line.
+fn root_reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = number("VICTORY_ROOT_REACH_KB").or_else(|| number("VICTORY_ROOT_REACH_MB").map(|mb| mb << 10)).unwrap_or(256);
+        if kb == 0 { 0 } else { (kb.min(4096) << 10).next_multiple_of(64 << 10) }
+    })
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    lookup_reaching(address, len, any, 0)
+}
+
+/// [`lookup`]; `reach`: for an ask without a length outside buffer objects,
+/// the bytes its window must hold from the address on (0: to the cell's end).
+fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5615,7 +5733,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, reach);
             }
         }
     }
@@ -5628,7 +5746,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, reach);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -5939,9 +6057,35 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// The window (start, bytes) an ask of `[address, end)` is named by outside
+/// buffer objects ([`loose`]): on `grid` with a length, on the 4 MiB grid
+/// without, holding `reach` bytes from `address` on if that is more.
+fn ask_window(address: u64, end: u64, unsized_ask: bool, reach: u64, grid: u64) -> (u64, u64) {
+    if !unsized_ask {
+        return window_of(address, end, grid);
+    }
+    let (cell, len) = window_of(address, end, WINDOW);
+    let line = cell + WINDOW;
+    if reach == 0 || len != WINDOW || address.saturating_add(reach) <= line {
+        return (cell, len);
+    }
+    // A bridge over the line: the last `reach` bytes of the cell and the
+    // first of the next, one window for every root view that near the line
+    // (not the cell and the next whole: 8 MiB a window cost 1.5-2 GB of
+    // windows in run `reach`).
+    let reach = reach.min(WINDOW);
+    (line - reach, 2 * reach)
+}
+
+/// `reach` ([`find_root`]): an ask without a length is named by the window
+/// that holds `reach` bytes from `address` on, on the 4 MiB grid: the cell
+/// alone while that fits in it, else the cell and the next one(s). Such a
+/// window is a copy of its own beside the cell's, as one an ask with a length
+/// across a cell's line makes; every list brings up to date the copy it
+/// bound. (Not with `VICTORY_WINDOW_TAILS=1`: tails end at their cell's end.)
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = ask_window(address, end, unsized_ask, reach, window());
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -6232,7 +6376,7 @@ mod write_combined_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
+        WINDOW, ask_window, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_of, window_victims,
     };
 
@@ -6385,6 +6529,30 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    /// `VICTORY_ROOT_REACH_MB`: a root view's window is its cell while the
+    /// reach fits in it, and runs on through the next cell when it does not;
+    /// asks with a length are named as before.
+    #[test]
+    fn a_root_views_window_reaches_past_its_cell_only_when_asked() {
+        const M: u64 = 1 << 20;
+        let cell = 0xd_1200_0000u64;
+        let near_end = cell + WINDOW - 0x8000;
+        // No reach: the cell, as always.
+        assert_eq!(ask_window(near_end, near_end + 1, true, 0, WINDOW), (cell, WINDOW));
+        // 1 MiB of reach, 32 KiB left: a bridge of 2 MiB over the line.
+        assert_eq!(ask_window(near_end, near_end + 1, true, M, WINDOW), (cell + WINDOW - M, 2 * M));
+        // 256 KiB of reach, 32 KiB left: the bridge of 512 KiB.
+        assert_eq!(ask_window(near_end, near_end + 1, true, M / 4, WINDOW), (cell + WINDOW - M / 4, M / 2));
+        // 256 KiB of reach and exactly that left: the cell alone.
+        assert_eq!(ask_window(cell + WINDOW - M / 4, cell + WINDOW - M / 4 + 1, true, M / 4, WINDOW), (cell, WINDOW));
+        // 1 MiB of reach and 2 MiB left: the cell alone.
+        assert_eq!(ask_window(cell + M, cell + M + 1, true, M, WINDOW), (cell, WINDOW));
+        // At the cell's first byte with 4 MiB of reach: the cell alone.
+        assert_eq!(ask_window(cell, cell + 1, true, 4 * M, WINDOW), (cell, WINDOW));
+        // An ask with a length keeps its grid, whatever the reach.
+        assert_eq!(ask_window(near_end, near_end + 0x100, false, 0, M), (cell + 3 * M, M));
     }
 }
 

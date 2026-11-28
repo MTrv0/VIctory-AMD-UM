@@ -45,6 +45,11 @@ pub(crate) struct Pending {
     asked: AtomicU64,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// Its second pipeline for draws under the console's quad sample mask
+    /// (`super::quad`), once asked for; `None` if its shaders could not be had.
+    quad: OnceLock<Option<Arc<Pending>>>,
+    /// It is such a second pipeline.
+    quad_of: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -71,11 +76,26 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             asked: AtomicU64::new(0),
+            quad: OnceLock::new(),
+            quad_of: false,
         }
     }
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// The second pipeline for draws under the quad sample mask: the same
+    /// state with `shaders` (its pixel shader in the mask's form), made once
+    /// asked ([`quad_ready`]). Its key is its own (the shaders' hashes).
+    pub(super) fn quad(&self, shaders: impl FnOnce() -> Option<Vec<Arc<Shader>>>) -> Option<&Arc<Pending>> {
+        self.quad
+            .get_or_init(|| {
+                let mut p = Pending::new(shaders()?, self.graphics.clone());
+                p.quad_of = true;
+                Some(Arc::new(p))
+            })
+            .as_ref()
     }
 
     fn make(&self) {
@@ -96,6 +116,9 @@ impl Pending {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
+            if self.quad_of {
+                super::quad::made(made.is_some(), &self.shaders);
+            }
             let _ = self.made.set(made);
         }
         let (lock, done) = &DONE;
@@ -106,7 +129,9 @@ impl Pending {
 
 /// Whether a compute program of `shaders` has `name` in its container.
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
-    shaders.iter().any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.bytes().is_some_and(|b| b.windows(name.len()).any(|w| w == name)))
 }
 
 /// A switch set to `0` while the structure builder is off
@@ -455,6 +480,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// A quad sample mask's second pipeline ([`Pending::quad`]) without
+/// waiting: `None` while it is being made (queued for a worker on first
+/// asking; the draw goes without the mask meanwhile, as all did before),
+/// then the host pipeline or `Some(None)` if it was not made. Not noted in the
+/// library's list of pipelines to start early: it is asked for afresh.
+pub(crate) fn quad_ready(p: &Arc<Pending>) -> Option<Option<&HostPipeline>> {
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
+    p.made.get().map(Option::as_ref)
 }
 
 /// How long draws wait for one pipeline in all, from the first that waited

@@ -42,6 +42,9 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// From `VirtualAlloc` with write watching ([`watched_alloc`]), not
+    /// from our allocator.
+    watched: bool,
 }
 
 struct Heap {
@@ -105,21 +108,113 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
     let mut heap = lock(&HEAP);
     let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-    // SAFETY: non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let watched = size >= WATCHED_SIZE && layout.align() <= WATCHED_ALIGN && heap_watch();
+    let ptr = if watched {
+        watched_alloc(layout.size())
+    } else {
+        // SAFETY: non-zero size.
+        unsafe { std::alloc::alloc_zeroed(layout) }
+    };
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
+    // The title's alignment (up to 64 KiB with `watched`; 2 KiB seen).
+    assert!((ptr as usize).is_multiple_of(layout.align()), "audio heap block misaligned");
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, layout, watched });
     heap.by_apu.insert(apu, ptr as usize);
+    drop(heap);
     // The big ones are named in the log: they are the title's audio memory
-    // given out of our allocator, which the memory line counts as ours.
-    if size >= 32 << 20 {
+    // given out of our allocator, which the memory line counts as ours, or
+    // from the host's (write-watched, out of that count).
+    if watched {
+        tracing::info!(mb = size >> 20, at = ?ptr, "audio memory for the title from VirtualAlloc, write-watched (VICTORY_AUDIO_HEAP_WATCH=0: from our allocator)");
+        watch_written(ptr as usize, layout.size());
+    } else if size >= 32 << 20 {
         tracing::info!(mb = size >> 20, at = ?ptr, "audio memory for the title from our allocator");
     }
     Some((ptr, apu))
+}
+
+/// Blocks this big or bigger are [`watched_alloc`]'s.
+const WATCHED_SIZE: usize = 32 << 20;
+/// The host's allocation granularity: alignments up to it are kept.
+const WATCHED_ALIGN: usize = 64 << 10;
+
+/// Whether big blocks come from `VirtualAlloc` with write watching, so that
+/// the log says how much of them the title ever writes
+/// (`VICTORY_AUDIO_HEAP_WATCH=0`: from our allocator, as before). The
+/// contents (zeroed) and the commit (all of it, at once) are the same.
+fn heap_watch() -> bool {
+    static ON: OnceLock<bool> =
+        OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || std::env::var_os("VICTORY_AUDIO_HEAP_WATCH").is_some_and(|v| v == "1"))
+}
+
+/// `len` bytes, committed, zeroed and write-watched; null if the host has
+/// none. Aligned to 64 KiB.
+fn watched_alloc(len: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    // SAFETY: a fresh allocation of our own.
+    unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }.cast()
+}
+
+/// How many bytes of `[at, at + len)` (write-watched) were written since it
+/// was allocated, asked in pieces (no reset); `None` if the host refuses
+/// (the block is gone).
+fn written(at: usize, len: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const PIECE: usize = 64 << 20;
+    const KERNEL_PAGE: usize = 4096;
+    let mut found = vec![0usize; PIECE / KERNEL_PAGE];
+    let (mut bytes, mut from) = (0, at);
+    while from < at + len {
+        let piece = PIECE.min(at + len - from);
+        let mut count = found.len();
+        let mut granularity = 0u32;
+        // SAFETY: room for `count` addresses; flags 0: nothing is reset.
+        let failed = unsafe {
+            GetWriteWatch(0, from as *const _, piece, found.as_mut_ptr().cast(), &mut count, &mut granularity)
+        } != 0;
+        if failed {
+            return None;
+        }
+        // A piece holds at most `found.len()` pages, so the answer is whole.
+        bytes += count * granularity as usize;
+        from += piece;
+    }
+    Some(bytes)
+}
+
+/// Says how much of the write-watched block at `at` the title has written,
+/// at about 60 s and 180 s after its allocation, then every 300 s, until it
+/// is freed.
+fn watch_written(at: usize, len: usize) {
+    let born = Instant::now();
+    let _ = std::thread::Builder::new().name("victory-audio-heap-watch".into()).spawn(move || {
+        let mut next = std::time::Duration::from_secs(60);
+        loop {
+            std::thread::sleep(next.saturating_sub(born.elapsed()));
+            let alive = lock(&HEAP).blocks.get(&at).is_some_and(|b| b.watched);
+            let Some(bytes) = alive.then(|| written(at, len)).flatten() else {
+                tracing::info!(at = format_args!("{at:#x}"), "audio heap: the write-watched block is gone");
+                return;
+            };
+            tracing::info!(
+                "audio heap: {} MB of {} MB written since it was allocated {} s ago (the rest is committed and never touched)",
+                bytes >> 20,
+                len >> 20,
+                born.elapsed().as_secs(),
+            );
+            next = if next.as_secs() < 180 {
+                std::time::Duration::from_secs(180)
+            } else {
+                next + std::time::Duration::from_secs(300)
+            };
+        }
+    });
 }
 
 fn heap_free(ptr: *mut u8) {
@@ -130,6 +225,12 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
+    if block.watched {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: allocated whole by `watched_alloc`.
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+        return;
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
 }
@@ -139,8 +240,13 @@ fn heap_free(ptr: *mut u8) {
 /// decide whether the call is valid.
 // shortcut: the cached and non-cached sizes are not enforced as limits;
 // enforce them if a title relies on running out.
-pub extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
+pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     const ALREADY_ALLOCATED: HRESULT = 0x8ACA_0001_u32 as i32;
+    tracing::info!(
+        "ApuCreateHeap: the title asks for {cached} bytes cached ({} MB) and {non_cached} bytes non-cached ({} MB)",
+        cached >> 20,
+        non_cached >> 20,
+    );
     if cached == 0 {
         return E_INVALIDARG;
     }
@@ -979,6 +1085,35 @@ mod tests {
         ApuFree(ptr);
         assert_eq!(ApuMapVirtualAddress(ptr), 0);
         assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x100, 6, 1), E_INVALIDARG);
+    }
+
+    /// A big block is write-watched: what the title writes of it is
+    /// counted, page by page, and nothing else; it reads zero and is freed.
+    #[test]
+    fn audio_heap_watch_counts_written_pages() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        // Past one piece of 64 MiB, so the count is asked in two.
+        let size = (65u32 << 20) + 100;
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, size, 2048, 0), S_OK);
+        let at = ptr as usize;
+        assert!(lock(&HEAP).blocks[&at].watched);
+        assert!(at.is_multiple_of(WATCHED_ALIGN) && apu.is_multiple_of(2048));
+        assert_eq!(written(at, size as usize), Some(0));
+        // SAFETY: inside the block; three pages, the last in the second
+        // piece.
+        unsafe {
+            assert_eq!(ptr.cast::<u8>().read(), 0);
+            ptr.cast::<u8>().write(1);
+            ptr.cast::<u8>().add(4096 + 10).write(2);
+            ptr.cast::<u8>().add(size as usize - 1).write(3);
+        }
+        assert_eq!(written(at, size as usize), Some(3 * 4096));
+        // Not reset by asking.
+        assert_eq!(written(at, size as usize), Some(3 * 4096));
+        ApuFree(ptr);
+        assert!(!lock(&HEAP).blocks.contains_key(&at));
+        assert_eq!(written(at, size as usize), None);
     }
 
     /// The context arrays and the heap exist once per process: tests that

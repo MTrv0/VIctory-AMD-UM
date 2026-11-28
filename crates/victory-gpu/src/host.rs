@@ -2682,6 +2682,28 @@ fn late_exact() -> bool {
 /// or listed is presented the old way. Once every second and a half a
 /// submission settles the flights all the same, for the sweep that lets
 /// idle host objects go (it needs nothing in the air).
+/// Frame generation's presents sent ahead as others are: under Wine
+/// unless `VICTORY_FG_SENT_AHEAD=0` (`=1` elsewhere), or as an A/B switch;
+/// diagnostics.
+#[cfg(feature = "diagnostics")]
+fn framegen_sent_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::ab::pick("VICTORY_FG_SENT_AHEAD").unwrap_or_else(|| {
+        *ON.get_or_init(|| match std::env::var("VICTORY_FG_SENT_AHEAD").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => {
+                use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+                // SAFETY: plain lookups in ntdll, always loaded.
+                unsafe {
+                    let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                    !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+                }
+            }
+        })
+    })
+}
+
 pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
@@ -3305,6 +3327,33 @@ static UNDER_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let scanning = std::time::Instant::now();
+    let spans = pending_spans(runs, |shadow| shadow.writes_pending());
+    stale_of(spans, scanning)
+}
+
+/// A submission's lists as their steps, in order, for the walks over them
+/// (in tests, steps of their own).
+trait Steps {
+    /// Each list's number and steps, in order.
+    fn each(&self, f: &mut dyn FnMut(usize, &[Step]));
+}
+
+impl Steps for [&HostList] {
+    fn each(&self, f: &mut dyn FnMut(usize, &[Step])) {
+        for (n, list) in self.iter().enumerate() {
+            f(n, &list.deferred().copies);
+        }
+    }
+}
+
+/// The walk of [`stale_under_flights`] (`VICTORY_SUBMIT_ONE_WALK=0`): per
+/// copy that `pending` (asked once, where the copy first comes), the span of
+/// what is refreshed of it, in the order the copies first come.
+fn pending_spans(
+    runs: &(impl Steps + ?Sized),
+    pending: impl Fn(&crate::shadow::Shadow) -> bool,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -3312,12 +3361,11 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
-    let scanning = std::time::Instant::now();
-    for list in runs {
-        for step in &list.deferred().copies {
+    runs.each(&mut |_, steps| {
+        for step in steps {
             if let Step::Refresh(shadow, address, len) = step {
                 let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
+                    pending(shadow).then(|| {
                         spans.push((shadow.clone(), *address, *address + *len));
                         spans.len() - 1
                     })
@@ -3328,7 +3376,36 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
                 }
             }
         }
-    }
+    });
+    spans
+}
+
+/// The walk for the submission's one asking (`VICTORY_SUBMIT_ONE_WALK=0`):
+/// per copy, the span of its refreshes for which `asked` (asked at each).
+fn asked_spans(runs: &(impl Steps + ?Sized), asked: impl Fn(&crate::shadow::Shadow) -> bool) -> Vec<(usize, usize)> {
+    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+    runs.each(&mut |_, steps| {
+        for step in steps {
+            if let Step::Refresh(shadow, address, len) = step
+                && asked(shadow)
+            {
+                let span = spans
+                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                    .or_insert((*address, *address + *len));
+                *span = (span.0.min(*address), span.1.max(*address + *len));
+            }
+        }
+    });
+    spans.into_values().collect()
+}
+
+/// Of `spans` (per copy shaders may be writing, the span of what the
+/// submission refreshes of it, found from `scanning` on), those
+/// [`stale_under_flights`] answers.
+fn stale_of(
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    scanning: std::time::Instant,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -5778,6 +5855,7 @@ impl Host {
         runs: &[&HostList],
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
+        walk: Option<&Walk>,
     ) {
         if relay_exact() && card_steps::stage() > 0 {
             for _ in 0..3 {
@@ -5785,7 +5863,11 @@ impl Host {
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
                 crate::watch::ask_once(ranges);
-                stale = stale_under_flights(runs);
+                // (The steps are as they were: the submission's one walk.)
+                stale = match walk {
+                    Some(walk) => walk.stale(),
+                    None => stale_under_flights(runs),
+                };
                 if stale.is_empty() {
                     return;
                 }
@@ -5911,7 +5993,13 @@ impl Host {
         // a timing run to time each on its own (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let mut marks: Vec<(usize, crate::copystat::Timed)> = Vec::with_capacity(2 * runs.len() + 3);
-        let mut batch = Batch::default();
+        // The last submission's batch, emptied, and one walk over the steps
+        // for what the asking, the look under flights and the refreshes in
+        // front take from them ([`one_walk`]); or as before.
+        let one = one_walk();
+        let mut batch = if one { Batch::reused() } else { Batch::default() };
+        // (Read once: `VICTORY_AB` may change it while this runs.)
+        let front = one && refresh_front();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -5921,24 +6009,19 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
-                    }
-                }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            let asked: Vec<(usize, usize)>;
+            let ranges: &[(usize, usize)] = if one {
+                let _walk = crate::timeline::span("submit: one walk over the steps");
+                batch.walked(runs, &parts, front);
+                &batch.walk.ranges
+            } else {
+                asked = asked_spans(runs, |shadow| shadow.asked_ahead());
+                &asked
+            };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            crate::watch::ask_once(ranges);
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -5952,13 +6035,27 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            let walk = one.then_some(&batch.walk);
+            let stale = match (behind, walk) {
+                (false, _) => Vec::new(),
+                (true, Some(walk)) => walk.stale(),
+                (true, None) => stale_under_flights(runs),
+            };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
+                self.settle_stale(&mut submitted, runs, stale, ranges, walk);
                 settled += settling.elapsed();
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
+        } else if behind
+            && !(if one {
+                let _walk = crate::timeline::span("submit: one walk over the steps");
+                batch.walked(runs, &parts, front);
+                batch.walk.stale()
+            } else {
+                stale_under_flights(runs)
+            })
+            .is_empty()
+        {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
@@ -5968,7 +6065,7 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
-        if refresh_front() {
+        if if one { front } else { refresh_front() } {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -5978,7 +6075,10 @@ impl Host {
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            let preluding = crate::timeline::span("the lists' steps: a list's prelude");
+            let prelude = list.prelude(&uploads);
+            preluding.end();
+            if let Some(prelude) = prelude {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -5993,7 +6093,9 @@ impl Host {
             ));
             lists.push(list.list.cast().ok());
         }
+        let filling = crate::timeline::span("the lists' steps: the fills left");
         batch.fill();
+        filling.end();
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
@@ -6035,6 +6137,8 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        // (Emptied for this thread's next submission, with `one_walk`.)
+        batch.give_back();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
             marks.push((lists.len(), crate::copystat::Timed::Compare));
@@ -7836,6 +7940,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
+        // (Around the walk, not a step: what of "the lists' steps" is the
+        // walk itself, the table of refreshes and the snapshots taken.)
+        let walking = crate::timeline::span("the lists' steps: a list's steps in order");
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
@@ -7964,6 +8071,8 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        walking.end();
+        let _claimed = crate::timeline::span("the lists' steps: a list's textures claimed");
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -8217,6 +8326,165 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// Kept for the thread's next submission, and its steps walked once
+    /// ([`one_walk`]).
+    one: bool,
+    walk: Walk,
+}
+
+/// Whether a submission's steps are walked once for what its one asking,
+/// the look under flights and the refreshes in front take from them, and its
+/// [`Batch`] is kept, emptied, for the thread's next one
+/// (`VICTORY_SUBMIT_ONE_WALK=0`: as before, a new batch and a walk for each,
+/// each with tables of its own; A/B-able in one run with
+/// `VICTORY_AB=<s>,VICTORY_SUBMIT_ONE_WALK`).
+///
+/// The walks over the steps were 5.7 to 7.2 ms of the submitting thread's
+/// walking frame (`target\agents-1128\11-critical-path.md`); upstream
+/// (VIctory-NVIDIA 19720fe) 2.4 % of theirs. What either way gives the same:
+/// `one_walk_tests`.
+fn one_walk() -> bool {
+    crate::toggled!("VICTORY_SUBMIT_ONE_WALK")
+}
+
+/// Room a kept batch's tables and lists keep at most, in entries: a burst
+/// (a loading screen's submission) does not hold its room for the session.
+const KEPT_ROOM: usize = 1 << 16;
+
+fn emptied<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > KEPT_ROOM {
+        v.shrink_to(KEPT_ROOM);
+    }
+}
+
+fn emptied_table<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(t: &mut std::collections::HashMap<K, V, S>) {
+    t.clear();
+    if t.capacity() > KEPT_ROOM {
+        t.shrink_to(KEPT_ROOM);
+    }
+}
+
+thread_local! {
+    /// This thread's last [`Batch`], emptied, with the room it grew to
+    /// ([`one_walk`]).
+    static KEPT_BATCH: std::cell::Cell<Option<Batch>> = const { std::cell::Cell::new(None) };
+}
+
+/// What one walk over a submission's steps finds ([`one_walk`]), for all
+/// that asks it of them: what [`asked_spans`], [`pending_spans`] and the
+/// walks of [`Batch::refresh_front`] and [`Batch::refresh_ahead`] each found
+/// on their own.
+#[derive(Default)]
+struct Walk {
+    /// Made for this submission.
+    done: bool,
+    /// Per copy refreshed, in the order the copies first come: the copy, the
+    /// span of all its refreshes, and that of those it was asked ahead at.
+    copies: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Option<(usize, usize)>)>,
+    /// Where each copy (by address) is in `copies`.
+    at: ByCopy<usize>,
+    /// The submission's one asking's ranges.
+    ranges: Vec<(usize, usize)>,
+    /// `touches` and `textures` were made: what [`Batch::refresh_front`]'s
+    /// own walk made, in its order.
+    touched: bool,
+    touches: Vec<Touch>,
+    textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Room for [`front_spans_in`].
+    front_at: ByCopy<usize>,
+    front_given: Vec<u32>,
+}
+
+impl Walk {
+    fn empty(&mut self) {
+        self.done = false;
+        self.touched = false;
+        emptied(&mut self.copies);
+        emptied_table(&mut self.at);
+        emptied(&mut self.ranges);
+        emptied(&mut self.touches);
+        emptied(&mut self.textures);
+        emptied_table(&mut self.front_at);
+        emptied(&mut self.front_given);
+    }
+
+    /// The walk over `runs`: each refresh's copy and span, and whether
+    /// `asked` (asked at each refresh, in order, as [`asked_spans`] does);
+    /// with `touched`, the touches of [`front_spans`] (a new part beginning at
+    /// each of `parts`) and with `textures` the textures' staging buffers, in
+    /// order, as [`Batch::refresh_front`] took them.
+    fn steps(
+        &mut self,
+        runs: &(impl Steps + ?Sized),
+        parts: &[usize],
+        touched: bool,
+        textures: bool,
+        asked: impl Fn(&crate::shadow::Shadow) -> bool,
+    ) {
+        self.empty();
+        self.done = true;
+        self.touched = touched;
+        let Walk { copies, at, ranges, touches, textures: staged, .. } = self;
+        // (Most come several times on end; no copy is at address 0.)
+        let mut last = (0, 0);
+        runs.each(&mut |n, steps| {
+            if touched && parts.contains(&n) {
+                touches.push(Touch::Part);
+            }
+            for step in steps {
+                match step {
+                    Step::Refresh(shadow, address, len) => {
+                        let (from, to) = (*address, *address + *len);
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let i = if last.0 == key {
+                            last.1
+                        } else {
+                            match at.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(i) => *i.get(),
+                                std::collections::hash_map::Entry::Vacant(place) => {
+                                    place.insert(copies.len());
+                                    copies.push((shadow.clone(), from, to, None));
+                                    copies.len() - 1
+                                }
+                            }
+                        };
+                        last = (key, i);
+                        let c = &mut copies[i];
+                        (c.1, c.2) = (c.1.min(from), c.2.max(to));
+                        if asked(shadow) {
+                            c.3 = Some(c.3.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
+                        }
+                        if touched {
+                            touches.push(Touch::Refresh(key, from, to));
+                        }
+                    }
+                    Step::GpuWrite(shadow, ..) if touched => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::Texture(upload) if touched && textures => staged.push(upload.staging.clone()),
+                    _ => {}
+                }
+            }
+        });
+        ranges.extend(copies.iter().filter_map(|c| c.3));
+    }
+
+    /// A copy the walk found, by address.
+    fn shadow(&self, key: usize) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
+        self.copies.get(*self.at.get(&key)?).map(|c| &c.0)
+    }
+
+    /// [`pending_spans`] of the walk: those copies of it that `pending`
+    /// (asked once each, in the order they first come).
+    fn pending(&self, pending: impl Fn(&crate::shadow::Shadow) -> bool) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        self.copies.iter().filter(|c| pending(&c.0)).map(|c| (c.0.clone(), c.1, c.2)).collect()
+    }
+
+    /// [`stale_under_flights`] of the walk: whether shaders may be writing a
+    /// copy is asked where that asked it, once a copy, in the same order.
+    fn stale(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        let scanning = std::time::Instant::now();
+        stale_of(self.pending(|shadow| shadow.writes_pending()), scanning)
+    }
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -8256,11 +8524,16 @@ fn refresh_front() -> bool {
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
+    front_spans_in(steps, &mut ByCopy::default(), &mut Vec::new())
+}
+
+/// [`front_spans`] in the room of `at` and `given` (emptied first).
+fn front_spans_in(steps: impl Iterator<Item = Touch>, at: &mut ByCopy<usize>, given: &mut Vec<u32>) -> Vec<(usize, usize, usize)> {
+    at.clear();
+    given.clear();
     // (Copy, from, to), in the order they come, and the part that gave it to
     // shaders last.
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    let mut given: Vec<u32> = Vec::new();
     let (mut part, mut last) = (1, usize::MAX);
     for step in steps {
         match step {
@@ -8300,6 +8573,12 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
+
+/// Whether [`Batch::refresh_front`] makes each list's part beside the
+/// submitting thread (renderer port #6, [`WIDE_PLAN_STEPS`]).
+fn wide_plan(runs: &[&HostList]) -> bool {
+    crate::watch::port_guard_plan() && runs.len() >= 2 && runs.iter().map(|list| list.deferred().copies.len()).sum::<usize>() >= WIDE_PLAN_STEPS
+}
 
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
@@ -8466,6 +8745,212 @@ mod front_tests {
     }
 }
 
+/// `VICTORY_SUBMIT_ONE_WALK`: the submission's one walk and kept batch give
+/// what the walks of before gave, each on its own and from a new batch.
+#[cfg(test)]
+mod one_walk_tests {
+    use super::{Batch, KEPT_ROOM, Step, Steps, asked_spans, pending_spans};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+
+    impl Steps for [Vec<Step>] {
+        fn each(&self, f: &mut dyn FnMut(usize, &[Step])) {
+            for (n, steps) in self.iter().enumerate() {
+                f(n, steps);
+            }
+        }
+    }
+
+    fn copies(n: usize) -> Vec<Arc<Shadow>> {
+        // (Never read: the walks look at steps, not at bytes.)
+        (0..n).map(|i| Shadow::unbacked(0x100_0000 * (i as u64 + 1), std::ptr::null_mut(), 0x10_0000, false)).collect()
+    }
+
+    /// A question about a copy whose answer changes from one asking to the
+    /// next: both sides must ask it as often, of the same copies, in the
+    /// same order, to agree.
+    fn flaky(seed: u64) -> impl Fn(&Shadow) -> bool {
+        let calls = std::cell::Cell::new(seed);
+        move |shadow: &Shadow| {
+            calls.set(calls.get().wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+            (calls.get() >> 33).wrapping_add(shadow.id()) % 4 != 0
+        }
+    }
+
+    fn by_address(spans: &[(Arc<Shadow>, usize, usize)]) -> Vec<(usize, usize, usize)> {
+        spans.iter().map(|(s, from, to)| (Arc::as_ptr(s) as usize, *from, *to)).collect()
+    }
+
+    /// The old gathering and the new one over `lists`, the new in `kept`
+    /// (a batch kept from earlier submissions): the ranges asked about, the
+    /// copies looked at under flights, what is refreshed in front and what
+    /// ahead, the same.
+    fn same(lists: &[Vec<Step>], parts: &[usize], seed: u64, kept: &mut Batch) {
+        let taken = |n: usize, i: usize| (n * 7 + i) % 3 == 0;
+        let mut planning = crate::timeline::span("test");
+        // As before: a walk and a new batch for each.
+        let mut asked_before = asked_spans(lists, flaky(seed));
+        let pending_before = pending_spans(lists, flaky(seed ^ 1));
+        let (front_before, due_before) = Batch::default().front_gathered(lists, parts, &mut planning);
+        let ahead_before = Batch::default().ahead_due(lists, taken);
+        // One walk, in the kept batch.
+        kept.one = true;
+        kept.walk.steps(lists, parts, true, false, flaky(seed));
+        let mut asked = kept.walk.ranges.clone();
+        let pending = kept.walk.pending(flaky(seed ^ 1));
+        let (front, due) = kept.front_walked(&mut planning);
+        let ahead = kept.ahead_due(lists, taken);
+        kept.empty();
+        // (The old asking's order was a hash table's; the asking sorts them.)
+        assert_eq!(asked.len(), asked_before.len(), "{lists:?}");
+        asked.sort_unstable();
+        asked_before.sort_unstable();
+        assert_eq!(asked, asked_before, "the ranges asked about");
+        assert_eq!(by_address(&pending), by_address(&pending_before), "the copies looked at under flights");
+        assert_eq!(by_address(&front), by_address(&front_before), "parts {parts:?}: refreshed in front");
+        assert_eq!(due.len(), due_before.len());
+        assert_eq!(by_address(&ahead), by_address(&ahead_before), "refreshed ahead");
+    }
+
+    impl std::fmt::Debug for Step {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Step::Refresh(s, a, l) => write!(f, "R{}:{a:#x}+{l}", s.id()),
+                Step::GpuWrite(s, a, l) => write!(f, "W{}:{a:#x}+{l}", s.id()),
+                Step::Copy(..) => write!(f, "Copy"),
+                Step::Fill(..) => write!(f, "Fill"),
+                Step::Run(_) => write!(f, "Run"),
+                Step::Host(..) => write!(f, "Host"),
+                Step::Texture(_) => write!(f, "Texture"),
+                Step::Placed(_) => write!(f, "Placed"),
+            }
+        }
+    }
+
+    fn refresh(s: &Arc<Shadow>, from: usize, len: usize) -> Step {
+        Step::Refresh(s.clone(), s.span().0 as usize + from, len)
+    }
+
+    fn write(s: &Arc<Shadow>, from: usize, len: usize) -> Step {
+        Step::GpuWrite(s.clone(), s.span().0 as usize + from, len)
+    }
+
+    #[test]
+    fn nothing_to_walk() {
+        let mut kept = Batch::default();
+        same(&[], &[], 1, &mut kept);
+        same(&[vec![], vec![], vec![]], &[1, 2], 2, &mut kept);
+        let c = copies(1);
+        // Steps, none a refresh.
+        same(&[vec![Step::Copy(0, 0, 0), Step::Run(Box::new(|| {})), write(&c[0], 0, 64)]], &[], 3, &mut kept);
+    }
+
+    #[test]
+    fn one_copy_many_spans() {
+        let c = copies(1);
+        let mut kept = Batch::default();
+        let make = || {
+            let mut list: Vec<Step> = (0..200).map(|i| refresh(&c[0], (i * 4099) % 70_000, 1 + i % 300)).collect();
+            list.push(refresh(&c[0], 5, 0));
+            list
+        };
+        same(&[make()], &[], 4, &mut kept);
+        let list = make();
+        let second: Vec<Step> = (0..50).map(|i| refresh(&c[0], 80_000 + i * 16, 16)).collect();
+        same(&[list, vec![], second], &[2], 5, &mut kept);
+    }
+
+    #[test]
+    fn overlapping_spans_and_writes_between() {
+        let c = copies(4);
+        let mut kept = Batch::default();
+        let lists = vec![
+            vec![refresh(&c[0], 0, 100), refresh(&c[1], 50, 100), refresh(&c[0], 80, 100), write(&c[0], 0, 10), refresh(&c[0], 0, 1000)],
+            vec![refresh(&c[2], 10, 5), write(&c[1], 0, 1), refresh(&c[1], 0, 10), refresh(&c[3], 0, 0), refresh(&c[2], 0, 20)],
+            vec![refresh(&c[1], 120, 30), Step::Fill(0, 0, 0, None), refresh(&c[0], 2000, 1), Step::Copy(0, 0, 0), refresh(&c[3], 7, 7)],
+        ];
+        for (n, parts) in [vec![], vec![1], vec![1, 2], vec![2]].iter().enumerate() {
+            same(&lists, parts, 10 + n as u64, &mut kept);
+        }
+    }
+
+    #[test]
+    fn steps_under_flights() {
+        // The copies shaders may be writing are those the question says,
+        // whatever the steps around them (refreshes ahead stop at a copy
+        // into title memory, or work of ours).
+        let c = copies(6);
+        let mut kept = Batch::default();
+        let lists = vec![
+            vec![refresh(&c[0], 0, 64), write(&c[0], 0, 64), refresh(&c[1], 0, 64), Step::Host(Box::new(|| {}), (0, 0))],
+            vec![refresh(&c[2], 64, 64), Step::Run(Box::new(|| {})), refresh(&c[3], 0, 8), write(&c[3], 0, 8)],
+            vec![refresh(&c[4], 0, 1), refresh(&c[5], 0, 1), refresh(&c[0], 512, 64), write(&c[5], 0, 1)],
+        ];
+        for seed in 0..64 {
+            same(&lists, &[2], seed, &mut kept);
+        }
+    }
+
+    #[test]
+    fn random_submissions_in_one_kept_batch() {
+        let c = copies(9);
+        let mut seed = 0x51ab_1e5u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let mut kept = Batch::default();
+        for round in 0..1500 {
+            let mut parts = Vec::new();
+            let lists: Vec<Vec<Step>> = (0..next(7))
+                .map(|n| {
+                    if n > 0 && next(3) == 0 {
+                        parts.push(n);
+                    }
+                    // A few copies a list, as the title's are, or any.
+                    let few = 1 + next(c.len());
+                    (0..next(60))
+                        .map(|_| {
+                            let s = &c[next(few)];
+                            match next(24) {
+                                0 => Step::Copy(0, 0, 0),
+                                1 => Step::Run(Box::new(|| {})),
+                                2 => Step::Fill(0, 0, 0, None),
+                                3 => Step::Host(Box::new(|| {}), (0, 0)),
+                                4..=7 => write(s, next(4096), next(512)),
+                                _ => refresh(s, next(8192), next(1024)),
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            same(&lists, &parts, round, &mut kept);
+        }
+    }
+
+    #[test]
+    fn a_kept_batch_comes_back_empty_and_not_too_big() {
+        let c = copies(3);
+        let list: Vec<Step> = (0..KEPT_ROOM + 5000).map(|i| refresh(&c[i % 3], i, 4)).collect();
+        let mut batch = Batch::reused();
+        assert!(batch.one);
+        batch.walk.steps(&[list][..], &[], true, false, |_| true);
+        assert!(batch.walk.touches.len() > KEPT_ROOM);
+        batch.ahead.insert(1, (0, 1));
+        batch.textures.insert(1);
+        batch.front = true;
+        batch.give_back();
+        let again = Batch::reused();
+        assert!(again.one && !again.front && !again.walk.done && !again.walk.touched);
+        assert!(again.refreshes.is_empty() && again.index.is_empty() && again.textures.is_empty() && again.ahead.is_empty());
+        assert!(again.due.is_empty() && again.placed.is_empty() && again.fills.is_empty());
+        assert!(again.walk.copies.is_empty() && again.walk.at.is_empty() && again.walk.ranges.is_empty() && again.walk.touches.is_empty());
+        assert!(again.walk.touches.capacity() <= KEPT_ROOM, "{}", again.walk.touches.capacity());
+        // The copies it held are let go of.
+        assert!(c.iter().all(|s| Arc::strong_count(s) == 2), "the test's own and the one never let go");
+    }
+}
+
 /// What a step is to the copies' refreshes, for [`written_spans`].
 enum Touch {
     /// A refresh of a copy (by address), from, to.
@@ -8608,6 +9093,51 @@ fn wide_textures() -> bool {
 }
 
 impl Batch {
+    /// This thread's last one, emptied ([`KEPT_BATCH`]), or a new one; kept
+    /// again by [`Batch::give_back`] ([`one_walk`]).
+    fn reused() -> Batch {
+        let mut batch = KEPT_BATCH.take().unwrap_or_default();
+        batch.one = true;
+        batch
+    }
+
+    /// Emptied, its room kept (up to [`KEPT_ROOM`]), for the thread's next
+    /// submission; with `one` only.
+    fn give_back(mut self) {
+        if !self.one {
+            return;
+        }
+        self.empty();
+        KEPT_BATCH.set(Some(self));
+    }
+
+    /// As [`Batch::default`] is, but for its room.
+    fn empty(&mut self) {
+        emptied(&mut self.refreshes);
+        emptied_table(&mut self.index);
+        self.textures.clear();
+        if self.textures.capacity() > KEPT_ROOM {
+            self.textures.shrink_to(KEPT_ROOM);
+        }
+        emptied(&mut self.due);
+        emptied(&mut self.placed);
+        emptied(&mut self.fills);
+        emptied_table(&mut self.ahead);
+        self.front = false;
+        self.walk.empty();
+    }
+
+    /// The submission's one walk over `runs` ([`Walk::steps`]), if it has
+    /// not been made: with `front`, what [`Batch::refresh_front`] takes too,
+    /// unless it will make that on the threads beside.
+    fn walked(&mut self, runs: &[&HostList], parts: &[usize], front: bool) {
+        if self.walk.done {
+            return;
+        }
+        let touched = front && !wide_plan(runs);
+        self.walk.steps(runs, parts, touched, wide_textures(), |shadow| shadow.asked_ahead());
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -8691,8 +9221,7 @@ impl Batch {
         // joined here in order (`list_front`, `join_fronts`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
-        let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
-        if crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
+        if wide_plan(runs) {
             #[derive(Clone, Copy)]
             struct Lists(*const *const HostList, usize);
             // SAFETY: the lists outlive the call, which waits for every job.
@@ -8726,14 +9255,38 @@ impl Batch {
             self.refresh_spans(spans, due, planning);
             return;
         }
+        // With `one_walk`: from the submission's one walk (made here if it
+        // was not), where that walk took what this one takes.
+        if self.one {
+            self.walked(runs, parts, true);
+        }
+        let (spans, due) = if self.one && self.walk.touched {
+            self.front_walked(&mut planning)
+        } else {
+            self.front_gathered(runs, parts, &mut planning)
+        };
+        self.refresh_spans(spans, due, planning);
+    }
+
+    /// The spans [`Batch::refresh_front`] brings up to date in front, and the
+    /// textures due, from its own walk over `runs`
+    /// (`VICTORY_SUBMIT_ONE_WALK=0`).
+    #[allow(clippy::type_complexity)]
+    fn front_gathered(
+        &mut self,
+        runs: &(impl Steps + ?Sized),
+        parts: &[usize],
+        planning: &mut crate::timeline::Span,
+    ) -> (Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>, Vec<std::sync::Arc<crate::texture::Staging>>) {
+        let mut due = Vec::new();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
-        for (n, list) in runs.iter().enumerate() {
+        runs.each(&mut |n, steps| {
             if parts.contains(&n) {
                 touches.push(Touch::Part);
             }
             let mut last = 0;
-            for step in &list.deferred().copies {
+            for step in steps {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -8752,13 +9305,36 @@ impl Batch {
                     _ => {}
                 }
             }
-        }
+        });
         planning.next("refreshes in front: the spans");
         let spans: Vec<_> = front_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
-        self.refresh_spans(spans, due, planning);
+        (spans, due)
+    }
+
+    /// [`Batch::front_gathered`] from the submission's one walk: the same
+    /// touches in the same order, the copies found by it.
+    #[allow(clippy::type_complexity)]
+    fn front_walked(
+        &mut self,
+        planning: &mut crate::timeline::Span,
+    ) -> (Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>, Vec<std::sync::Arc<crate::texture::Staging>>) {
+        let mut due = Vec::new();
+        let Batch { walk, textures, .. } = self;
+        // As `texture_due`, in the order the walk met them.
+        for staging in &walk.textures {
+            if textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize) {
+                due.push(staging.clone());
+            }
+        }
+        planning.next("refreshes in front: the spans");
+        let Walk { touches, front_at, front_given, .. } = &mut *walk;
+        let found = front_spans_in(touches.drain(..), front_at, front_given);
+        walk.touched = false;
+        let spans: Vec<_> = found.into_iter().filter_map(|(key, from, to)| Some((walk.shadow(key)?.clone(), from, to))).collect();
+        (spans, due)
     }
 
     /// The rest of [`Batch::refresh_front`]: `spans` brought up to date in
@@ -8843,27 +9419,10 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
-        'steps: for list in runs {
-            for (i, step) in list.deferred().copies.iter().enumerate() {
-                touches.push(match step {
-                    Step::Refresh(shadow, at, len) => {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        copies.entry(key).or_insert_with(|| shadow.clone());
-                        Touch::Refresh(key, *at, *at + *len)
-                    }
-                    Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
-                    Step::Copy(..) if taken(list, i) => Touch::Nothing,
-                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
-                    _ => Touch::Nothing,
-                });
-            }
+        if self.one {
+            self.walked(runs, &[], false);
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
-            .into_iter()
-            .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
-            .collect();
+        let due = self.ahead_due(runs, |n, i| taken(runs[n], i));
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -8886,6 +9445,52 @@ impl Batch {
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
             SPLIT[9].fetch_add(ns, Ordering::Relaxed);
         }
+    }
+
+    /// What [`Batch::refresh_ahead`] brings up to date: copies and fills
+    /// that `taken` names (list's number, step's) are not done on the CPU.
+    /// The copies from the submission's one walk if it was made
+    /// ([`one_walk`]), else from a table of its own.
+    fn ahead_due(&mut self, runs: &(impl Steps + ?Sized), taken: impl Fn(usize, usize) -> bool) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+        let one = self.one && self.walk.done;
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+        let mut touches = if one { std::mem::take(&mut self.walk.touches) } else { Vec::new() };
+        touches.clear();
+        self.walk.touched = false;
+        // Up to the first step that writes title memory, of whichever list.
+        let mut stopped = false;
+        runs.each(&mut |n, steps| {
+            if stopped {
+                return;
+            }
+            for (i, step) in steps.iter().enumerate() {
+                touches.push(match step {
+                    Step::Refresh(shadow, at, len) => {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        if !one {
+                            copies.entry(key).or_insert_with(|| shadow.clone());
+                        }
+                        Touch::Refresh(key, *at, *at + *len)
+                    }
+                    Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
+                    Step::Copy(..) if taken(n, i) => Touch::Nothing,
+                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => {
+                        stopped = true;
+                        return;
+                    }
+                    _ => Touch::Nothing,
+                });
+            }
+        });
+        let found = written_spans(touches.drain(..));
+        if one {
+            self.walk.touches = touches;
+        }
+        let walk = &self.walk;
+        found
+            .into_iter()
+            .filter_map(|(key, from, to)| Some((if one { walk.shadow(key)? } else { copies.get(&key)? }.clone(), from, to)))
+            .collect()
     }
 
     /// The fills noted are done.
@@ -9889,8 +10494,13 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = if crate::framegen::active() {
-            format!(" | VIctory {:.0} fps ({fps:.1}x2 FG) {ms:.1} ms/frame {draws:.0} draws/frame", fps * 2.0)
+        // Frames the frame generation proxy showed, generated ones too.
+        static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let shown_now = crate::framegen::shown_total();
+        let shown = shown_now.saturating_sub(SHOWN.swap(shown_now, Ordering::Relaxed)) as f64;
+        let text = if shown > 0.0 {
+            let shown_fps = shown / (ms * frames / 1000.0);
+            format!(" | VIctory {shown_fps:.0} fps shown ({fps:.0} rendered) {ms:.1} ms/frame {draws:.0} draws/frame")
         } else {
             format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
         };
@@ -10063,7 +10673,11 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let read_now = read_now || (p.framegen.is_some() && !framegen_ahead());
+            #[cfg(feature = "diagnostics")]
+            let fg_ahead = framegen_ahead() || framegen_sent_ahead();
+            #[cfg(not(feature = "diagnostics"))]
+            let fg_ahead = framegen_ahead();
+            let read_now = read_now || (p.framegen.is_some() && !fg_ahead);
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -10186,6 +10800,7 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            // Frame generation's HUD-less colour: the frame before the panel.
             if let Some(fg) = &mut p.framegen {
                 fg.keep_hudless(&self.device, copy, &back, [width, height]);
             }

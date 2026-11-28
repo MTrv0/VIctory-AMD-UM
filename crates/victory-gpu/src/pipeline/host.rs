@@ -35,6 +35,37 @@ pub(crate) struct GraphicsState {
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
+/// A copy whose input elements point into its own names (the quad mask's
+/// second pipeline of a title pipeline, `super::quad`).
+impl Clone for GraphicsState {
+    fn clone(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*e
+            })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -177,11 +208,11 @@ impl GraphicsState {
                 10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
-                    self.depth_bounds = false;
+                    self.depth_bounds = depth_bounds_always();
                 }
                 21 => {
                     let d = data.cast::<D3D12_DEPTH_STENCIL_DESC1>().read_unaligned();
-                    self.depth_bounds = d.DepthBoundsTestEnable.as_bool();
+                    self.depth_bounds = d.DepthBoundsTestEnable.as_bool() || depth_bounds_always();
                     self.depth = D3D12_DEPTH_STENCIL_DESC {
                         DepthEnable: d.DepthEnable,
                         DepthWriteMask: d.DepthWriteMask,
@@ -396,6 +427,9 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Samples per pixel of its targets (1 for compute): which bits of each
+    /// pixel's group of the console's quad sample mask count (`super::quad`).
+    pub(crate) samples: u32,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -459,6 +493,12 @@ impl HostPipeline {
                 s.translated()?;
             }
         }
+        // Their host code, alive to the end of the build (it may have to be
+        // read back: `Shader::dxil`, which logs one that cannot be).
+        let dxil: Vec<Arc<[u8]>> = {
+            let _code = crate::timeline::span("pipeline: get host code");
+            stages.iter().map(|(s, _)| s.dxil()).collect::<Option<_>>()?
+        };
         let host = host()?;
 
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
@@ -609,13 +649,10 @@ impl HostPipeline {
         // driver's table differ between runs: `library::with_static_samplers`).
         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            dxil.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |d| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: d.as_ptr().cast(),
+                BytecodeLength: d.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -653,6 +690,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                samples: 1,
                 state: String::new(),
             });
         }
@@ -707,6 +745,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                samples: g.samples.Count,
                 state: String::new(),
             });
         }
@@ -717,9 +756,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match victory_shader::emit::rect_list_gs(&dxil[0], dxil.get(1).map(|d| &d[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -816,13 +853,9 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             over: {
-                use windows::Win32::Graphics::Direct3D12::{
-                    D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD,
-                };
                 let b = &g.blend.RenderTarget[0];
                 g.targets.NumRenderTargets == 1
-                    && g.targets.RTFormats[0]
-                        == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+                    && g.targets.RTFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM
                     && b.BlendEnable.as_bool()
                     && b.SrcBlend == D3D12_BLEND_ONE
                     && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
@@ -836,6 +869,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            samples: g.samples.Count,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -895,6 +929,25 @@ fn stream_pipeline<S>(
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
+/// `VICTORY_DEPTH_BOUNDS_ALWAYS=1` (off unless set): every graphics pipeline
+/// with a depth description tests the depth bounds, as the console is said
+/// to unless a pipeline turns the test off (its bounds are 0 and 1 until the
+/// title sets them, which pass everything). A trial for the vehicles'
+/// missing panels: the title has a pass named for depth bounds in vehicle
+/// interiors, and a pipeline of ours made without the flag ignores the
+/// bounds the title sets. The pipelines are made anew once (the flag is in
+/// their key).
+fn depth_bounds_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DEPTH_BOUNDS_ALWAYS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("every graphics pipeline with a depth description tests the depth bounds (VICTORY_DEPTH_BOUNDS_ALWAYS=1)");
+        }
+        on
+    })
+}
+
 fn graphics_depth_bounds_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1533,6 +1586,33 @@ mod tests {
             element(DXGI_FORMAT_R32G32B32_FLOAT, APPEND),
         ];
         assert_eq!(offsets(&c), [0, 4, 12]);
+    }
+
+    /// A copy of a graphics state (the quad sample mask's second pipeline)
+    /// describes the same state, its input elements naming its own copies of
+    /// the names.
+    #[test]
+    fn a_copied_graphics_state_names_its_own_inputs() {
+        let names = vec![c"TEXCOORD".to_owned(), c"NORMAL".to_owned()];
+        let inputs = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(n.as_ptr().cast()),
+                ..element(DXGI_FORMAT_R32G32_FLOAT, 8 * i as u32)
+            })
+            .collect();
+        let mut g = GraphicsState { inputs, names, sample_mask: 7, ..GraphicsState::default() };
+        g.samples.Count = 4;
+        let copy = g.clone();
+        assert_eq!(copy.describe(), g.describe());
+        for (e, n) in copy.inputs.iter().zip(&copy.names) {
+            assert_eq!(e.SemanticName.0, n.as_ptr().cast());
+        }
+        assert_ne!(copy.inputs[0].SemanticName.0, g.inputs[0].SemanticName.0);
+        drop(g);
+        // SAFETY: the copy's names live as long as the copy.
+        assert_eq!(unsafe { CStr::from_ptr(copy.inputs[1].SemanticName.0.cast()) }, c"NORMAL");
     }
 
     /// An explicit offset near 4 GiB overflowed the next appended offset
