@@ -354,7 +354,7 @@ pub struct Object {
 
 #[repr(C)]
 pub struct Device {
-    vtable: &'static Table<21>,
+    vtable: &'static Table<22>,
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
@@ -1166,7 +1166,9 @@ extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     E_NOTIMPL
 }
 
-static DEVICE: Table<21> = Table([
+/// The device interface: 22 methods, up to exclusive raw access taken
+/// (0xa0) and given back (0xa8), so that none jumps past the table.
+static DEVICE: Table<22> = Table([
     no_interface as *const (),        // 0x00
     add_ref as *const (),             // 0x08 AddRef
     add_ref as *const (),             // 0x10 Release
@@ -1187,7 +1189,8 @@ static DEVICE: Table<21> = Table([
     unsupported::<0x88> as *const (), //
     unsupported::<0x90> as *const (), //
     unsupported::<0x98> as *const (), //
-    unsupported::<0xa0> as *const (), //
+    unsupported::<0xa0> as *const (), // exclusive raw access
+    unsupported::<0xa8> as *const (), //
 ]);
 
 fn reading<'a>(this: *const Reading) -> &'a Reading {
@@ -1720,6 +1723,19 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    /// The interface tables are as long as the header's: input 22 (to
+    /// 0xa8), device 22 (to 0xa8), reading 25 (to 0xc0).
+    #[test]
+    fn tables_are_the_headers_length() {
+        assert_eq!(INPUT.0.len() * 8, 0xb0);
+        assert_eq!(DEVICE.0.len() * 8, 0xb0);
+        assert_eq!(READING.0.len() * 8, 0xc8);
+        let device: extern "system" fn(*const c_void) -> HRESULT =
+            // SAFETY: the slot holds a method of that shape.
+            unsafe { std::mem::transmute(DEVICE.0[0xa8 / 8]) };
+        assert_eq!(device(std::ptr::null()), E_NOTIMPL);
+    }
 
     #[derive(Default)]
     struct FakeHost {

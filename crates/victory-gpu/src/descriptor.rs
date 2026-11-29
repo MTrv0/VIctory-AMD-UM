@@ -12,6 +12,9 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// Textures made as their view is written into a slot again (`VICTORY_WAITING_AGAIN`).
+#[cfg(windows)]
+pub(crate) mod again;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -377,6 +380,38 @@ pub(crate) fn round_mark() -> u64 {
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
     let (from, to) = (at as u64, at as u64 + len as u64);
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
+}
+
+#[cfg(windows)]
+impl SyncedHeaps {
+    /// Nothing to wait for (a list of ours that reads no title heap:
+    /// `VICTORY_PRESENT_ALONE`).
+    pub(crate) fn none() -> SyncedHeaps {
+        SyncedHeaps(None)
+    }
+
+    /// The round it waits for when dropped; `None` if it was done at once.
+    pub(crate) fn round(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+/// Waits until round `mark` of the heaps' records is done (0: none); whether
+/// it had to wait (`VICTORY_SEND_STAGE`: a step that writes a heap's title
+/// memory waits for the round handed with the submission before it).
+#[cfg(windows)]
+pub(crate) fn wait_round(mark: u64) -> bool {
+    if mark == 0 {
+        return false;
+    }
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if rounds.1 >= mark {
+        return false;
+    }
+    while rounds.1 < mark {
+        rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -953,6 +988,26 @@ pub(crate) fn release_dynamic_all(runs: &[(usize, u64, u32, u32)]) {
     }
 }
 
+/// Makes a list's runs of dynamic slots null views before they are given
+/// back (`host::Held`), where the heap and its host heap still stand and the
+/// host heap is the one the run was taken from.
+#[cfg(windows)]
+pub(crate) fn null_dynamic_all(runs: &[(usize, u64, u32, u32)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(heap, id, first, n) in runs {
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+            && host.id() == id
+        {
+            host.null_range(first, n);
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -999,9 +1054,22 @@ impl Drop for Heap {
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
+/// depth, and the console's unbounded samplers, sized as samplers).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    if kind == UNBOUNDED_SAMPLERS {
+        said_unbounded();
+    }
+    [32, 16, 128, 128, 16].get(kind as usize).copied()
+}
+
+/// The console's heap type 4: samplers without a size limit.
+const UNBOUNDED_SAMPLERS: u32 = 4;
+
+/// Refused before (an increment of 0, E_INVALIDARG): said once, so a run
+/// tells whether the title ever asks for one.
+fn said_unbounded() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!("the title asks for the unbounded sampler heap (type 4): made as a sampler heap"));
 }
 
 /// Device method.
@@ -1646,6 +1714,11 @@ fn wait_for(resource: usize, handle: u64) {
     if many {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
+    } else if again::written_again(resource, handle, || crate::resource::title_fills(resource as This)) {
+        // Written into its slot again in a later frame (`VICTORY_WAITING_AGAIN`).
+        let began = std::time::Instant::now();
+        let copy = crate::resource::host_copy(resource as This);
+        again::made(copy.map(|c| c.card_bytes()), began);
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
@@ -1658,7 +1731,21 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    make_waiting_of(take_made_late());
+}
+
+/// The textures made since the last call, for [`make_waiting_of`]: taken when
+/// a submission is prepared (`VICTORY_SEND_STAGE`), their slots made by the
+/// send stage once the submission's round of the heaps' records is done,
+/// before its lists go to the queue.
+#[cfg(windows)]
+pub(crate) fn take_made_late() -> Vec<usize> {
+    std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// [`make_waiting`] for the textures `made`.
+#[cfg(windows)]
+pub(crate) fn make_waiting_of(made: Vec<usize>) {
     for resource in made {
         let handles = WAITING
             .lock()
@@ -2084,9 +2171,15 @@ pub(crate) extern "system" fn create_heap(
     out: *mut This,
 ) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
-    let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
+    let Some(&(mut desc)) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if desc.kind == UNBOUNDED_SAMPLERS {
+        said_unbounded();
+        // Samplers whose border colours come from a short table: kept as
+        // a plain sampler heap.
+        desc.kind = SAMPLERS;
+    }
     let Some(size) = increment(desc.kind).map(|i| u64::from(i) * u64::from(desc.count.max(1)))
     else {
         return E_INVALIDARG;
@@ -2187,6 +2280,19 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    /// The console's unbounded sampler heap (type 4) is a sampler heap.
+    #[test]
+    fn the_unbounded_sampler_heap_is_made_as_samplers() {
+        assert_eq!(increment_size(std::ptr::null(), 4), 16);
+        assert_eq!(increment_size(std::ptr::null(), 5), 0);
+        let mut heap = std::ptr::null();
+        let desc = HeapDesc { kind: 4, count: 8, flags: 0, nodes: 0 };
+        let none = Placement { address: 0, size: 0 };
+        assert_eq!(create(desc, none, &mut heap), S_OK);
+        assert!(!heap.is_null());
+        slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap);
     }
 
     #[cfg(windows)]

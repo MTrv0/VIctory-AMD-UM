@@ -480,7 +480,11 @@ struct Counting;
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let mut at = unsafe { std::alloc::System.alloc(layout) };
+        if at.is_null() && victory_core::last_words::out_of_memory(layout.size()) {
+            // SAFETY: as above; once, after the reserve was given back.
+            at = unsafe { std::alloc::System.alloc(layout) };
+        }
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -490,7 +494,11 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let mut at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if at.is_null() && victory_core::last_words::out_of_memory(layout.size()) {
+            // SAFETY: as above; once, after the reserve was given back.
+            at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        }
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -507,7 +515,11 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let mut moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        if moved.is_null() && victory_core::last_words::out_of_memory(size) {
+            // SAFETY: as above (a failed realloc leaves the block as it was).
+            moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        }
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);

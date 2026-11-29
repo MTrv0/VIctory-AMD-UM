@@ -826,11 +826,37 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// [`State::bind`] binds again from the start, after a pass of ours
+    /// recorded in the middle of it took the title's state
+    /// (`VICTORY_PLANE_NOW`, [`HostList::take_title_state_lost`]).
+    rebinding: bool,
+    /// Which of the parts the list is cut into at its waits records now
+    /// (one more at each cut, `crate::list::cut`; [`made_before_a_cut`]).
+    part: u32,
+    /// What its fresh tables show, held by the list, and the runs of its
+    /// tables made so, nulled before they are given back
+    /// (`crate::descriptor::host::Held`, `VICTORY_LIST_HOLDS`).
+    held: crate::descriptor::host::Held,
+    nulled: crate::descriptor::host::Runs,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        crate::descriptor::release_dynamic_all(&self.dynamic);
+        self.let_go_tables();
+    }
+}
+
+impl State {
+    /// Gives back the dynamic slots the list holds, with what its tables
+    /// held (`crate::descriptor::host::let_go`).
+    fn let_go_tables(&mut self) {
+        // Its views are done with too (`VICTORY_LIST_VIEWS_OWNED`).
+        crate::descriptor::host::list_views_done(self.recording);
+        crate::descriptor::host::let_go(
+            std::mem::take(&mut self.nulled),
+            std::mem::take(&mut self.dynamic),
+            std::mem::take(&mut self.held),
+        );
     }
 }
 
@@ -899,8 +925,7 @@ impl State {
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
         self.dynamic_slab = None;
-        crate::descriptor::release_dynamic_all(&self.dynamic);
-        self.dynamic.clear();
+        self.let_go_tables();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -1946,6 +1971,15 @@ impl State {
     /// shortcut: the render target views are made again from the handles'
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
+    pub(crate) fn replay_after_cut(&mut self, list: &HostList) {
+        // Tables made from here on are this part's ([`made_before_a_cut`]).
+        self.part = self.part.wrapping_add(1);
+        self.replay(list);
+    }
+
+    /// What the title set so far, set again on the host list (after a cut,
+    /// [`State::replay_after_cut`], or after a pass of ours took it,
+    /// `VICTORY_PLANE_NOW`).
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -2284,8 +2318,41 @@ impl State {
                 DEPTH_WRITE
             };
             crate::list::ensure_state(list, self.depth as This, state);
+            // The depth target's own plane was drawn just now, after the
+            // draw was bound (`VICTORY_PLANE_NOW`): its state again, and
+            // the draw prepared from the start.
+            if list.take_title_state_lost() && !self.rebinding {
+                return self.bind_again(list, |s| s.prepare_for(list, indexed, mesh));
+            }
         }
         true
+    }
+
+    /// After a pass of ours took the title's state in the middle of binding
+    /// a draw (`VICTORY_PLANE_NOW`): the title's state set again, and `bind`
+    /// run once more from the start. It finds that plane up to date; if it
+    /// draws another's (a table the first run had not reached yet), once
+    /// more, so the draw never runs with our pass's state.
+    fn bind_again(&mut self, list: &HostList, mut bind: impl FnMut(&mut Self) -> bool) -> bool {
+        self.rebinding = true;
+        // (Each run brings at least one plane up to date; a draw reads few.)
+        let mut bound = None;
+        for _ in 0..8 {
+            self.replay(list);
+            let ran = bind(self);
+            if !list.take_title_state_lost() {
+                bound = Some(ran);
+                break;
+            }
+        }
+        self.rebinding = false;
+        // Never bound with the title's state: not drawn at all, and the
+        // next draw sets the title's state again.
+        bound.unwrap_or_else(|| {
+            once!("a draw whose depth planes were drawn again and again is dropped");
+            self.replay(list);
+            false
+        })
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -2296,6 +2363,12 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // A pass of ours since the last draw (a depth plane drawn for a
+        // copy's use, `VICTORY_PLANE_NOW`): the title's targets, viewports
+        // and the rest again.
+        if list.take_title_state_lost() {
+            self.replay(list);
+        }
         let l = &list.list;
         crate::resource::cast::bound();
         if !compute
@@ -2417,6 +2490,14 @@ impl State {
             }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
+            // A depth plane this draw reads was drawn just now
+            // (`HostList::twin_use`, `VICTORY_PLANE_NOW`): our pass took the
+            // pipeline, root signature, heaps, targets and the rest set
+            // above. The title's again, and bound from the start (the plane
+            // is up to date then, and nothing draws it again).
+            if list.take_title_state_lost() && !self.rebinding {
+                return self.bind_again(list, |s| s.bind(list, p, compute));
+            }
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
@@ -2854,6 +2935,12 @@ impl State {
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
             return Some(gpu);
         }
+        // With `VICTORY_SWEEP_FIRST` the pass's refreshes go to the first
+        // such list submitted in a frame, whichever began it; diagnostics
+        // builds count how often that is another list either way.
+        if !per_heap && crate::host::aside::on() && (cfg!(feature = "diagnostics") || crate::host::aside::sweep_first()) {
+            list.picks_from(std::ptr::from_ref(heap) as usize);
+        }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
@@ -2873,7 +2960,7 @@ impl State {
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
+            list.refreshes_coming(at, move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
@@ -5143,7 +5230,12 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            let part = self.part;
+            if let Some(known) = self
+                .fresh_tables
+                .get_mut(&key)
+                .filter(|known| found_again(known.part, part, made_before_a_cut))
+            {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5206,7 +5298,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), part });
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5224,6 +5316,12 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // The list holds what this table's views show, and nulls its
+            // slots before it gives them back (`VICTORY_LIST_HOLDS`).
+            let holds = list_views && crate::descriptor::host::list_holds();
+            if holds {
+                self.nulled.push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -5234,7 +5332,7 @@ impl State {
                 if list_views
                     && group.halves.binary_search(&k).is_err()
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, holds.then_some(&mut self.held))
                 {
                     let kind = group
                         .entry(k)
@@ -6632,6 +6730,109 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+    /// The part of the list it was made in ([`State::part`]).
+    part: u32,
+}
+
+/// Since the last frame-rate line: draws and dispatches whose table was made
+/// in a part of their list ahead of a cut at a wait.
+pub(crate) static CUT_TABLES: AtomicU64 = AtomicU64::new(0);
+
+/// A draw's table was made by a part of its list ahead of a cut: whether it
+/// is made again (`VICTORY_CUT_TABLES=1`; off unless set: used as it is, as
+/// before). Counted either way.
+///
+/// A list is cut at its waits for memory values into host lists that are
+/// submitted, land and are reset each on its own (`crate::list::cut`). Their
+/// dynamic slots stay with the last part until it has run, but the constant
+/// buffers a table shows lie in scratch memory of the host list that
+/// recorded them (`HostList::scratch_held`), and that list gives its chunks
+/// back when it is reset, after its own part ran: the next list to ask takes
+/// them and writes its own constants there at its submission. A part behind
+/// the cut stands at its wait meanwhile, or is on the card, and its draws
+/// that found the table read that list's constants.
+fn made_before_a_cut() -> bool {
+    CUT_TABLES.fetch_add(1, Ordering::Relaxed);
+    cut_tables()
+}
+
+/// Whether a table made in part `made` of its list is used as it is by a
+/// draw of part `now`: always in the same part; else unless `again` says it
+/// is made again ([`made_before_a_cut`], asked only then).
+fn found_again(made: u32, now: u32, again: impl FnOnce() -> bool) -> bool {
+    made == now || !again()
+}
+
+#[cfg(test)]
+mod cut_tables_tests {
+    use super::*;
+
+    /// A table is found as it is within its part; behind a cut it is made
+    /// again only with the switch, and the cut is counted either way.
+    #[test]
+    fn tables_ahead_of_a_cut_are_made_again_only_with_the_switch() {
+        let asked = &std::cell::Cell::new(0);
+        let ask = |on: bool| {
+            move || {
+                asked.set(asked.get() + 1);
+                on
+            }
+        };
+        assert!(found_again(3, 3, ask(true)));
+        assert_eq!(asked.get(), 0, "not asked within a part");
+        assert!(found_again(2, 3, ask(false)));
+        assert!(!found_again(2, 3, ask(true)));
+        assert_eq!(asked.get(), 2);
+        let before = CUT_TABLES.load(Ordering::Relaxed);
+        let _ = made_before_a_cut();
+        assert!(CUT_TABLES.load(Ordering::Relaxed) > before);
+        // Off unless set.
+        if std::env::var_os("VICTORY_CUT_TABLES").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert!(!cut_tables());
+        }
+    }
+
+    /// A cut begins another part; setting the title's state again for
+    /// another reason (a pass of ours, `VICTORY_PLANE_NOW`) does not.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_cut_begins_another_part() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let mut state = State::default();
+        let list = host.new_list().unwrap();
+        state.replay(&list);
+        assert_eq!(state.part, 0);
+        state.replay_after_cut(&list);
+        state.replay_after_cut(&list);
+        assert_eq!(state.part, 2);
+        list.close();
+    }
+}
+
+/// `VICTORY_CUT_TABLES` ([`made_before_a_cut`]).
+fn cut_tables() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CUT_TABLES") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CUT_TABLES"))
+}
+
+/// For the frame-rate line: draws that found a table made ahead of a cut.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn cut_tables_log(frames: f64) {
+    let cut = CUT_TABLES.swap(0, Ordering::Relaxed);
+    if cut > 0 {
+        let again = if cut_tables() { "made again" } else { "used as they were" };
+        tracing::info!(
+            "tables made ahead of a cut at a wait, found by a draw behind it: {cut} ({:.2} per frame), {again} \
+             (VICTORY_CUT_TABLES)",
+            cut as f64 / frames
+        );
+    }
 }
 
 /// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs

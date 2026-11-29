@@ -20,6 +20,7 @@ pub use victory_gpu::frames_begun;
 pub mod modules;
 mod registry;
 pub mod runtime;
+mod title_stream;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

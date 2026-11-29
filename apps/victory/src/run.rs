@@ -245,6 +245,16 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    // Game speed below 15 fps (VICTORY_SIM_STEP_MAX_MS, off without it): the
+    // simulation's longest step, 66.7 ms in the title, so that slow frames
+    // do not slow the game down.
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_step_max_ms() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { victory_loader::frame_rate::apply_step_max(image.base(), size, ms) };
+        println!("game speed: longest simulation step {ms} ms: {done:?}");
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it). With VICTORY_FSR_4K set, still
     // apply VICTORY_OUTPUT (e.g. 3440x1440 ultrawide) while keeping the FSR
@@ -260,6 +270,14 @@ pub fn run(
             unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
         }
     }
+    // The title's submission thread puts its cache-flush list in the call of
+    // the lists around it (VICTORY_TITLE_SUBMIT_MERGE; off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -267,6 +285,10 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // What ends the process when nothing can be allocated (the commit limit
+    // reached), a stack overflow, or the console closed: to both logs
+    // (VICTORY_LAST_WORDS, on; its reserve VICTORY_RESERVE_MB, 16).
+    victory_core::last_words::init(Some(&temp.with_file_name("crashes.log")));
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);

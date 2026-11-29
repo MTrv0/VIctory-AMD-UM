@@ -34,6 +34,12 @@ pub(crate) mod critical;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// Without the diagnostics allocator (`copystat`), the system's with last
+/// words when it refuses a block (`victory_core::last_words`).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: victory_core::last_words::Allocator = victory_core::last_words::Allocator;
+mod contract;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

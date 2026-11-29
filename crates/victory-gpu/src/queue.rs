@@ -733,6 +733,27 @@ extern "system" fn signal2_x(
 }
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
+
+/// The GPU and CPU clocks read together `(gpu, cpu)`: the GPU's in
+/// [`TIMESTAMP_FREQUENCY`] ticks, the CPU's performance counter. (No call
+/// of the title's seen; it answered E_NOTIMPL before.)
+extern "system" fn clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
+    if gpu.is_null() || cpu.is_null() {
+        return E_INVALIDARG;
+    }
+    Written::GpuTimestamp.write(gpu.cast(), 8);
+    Written::SystemTimestamp.write(cpu.cast(), 8);
+    S_OK
+}
+
+/// Signal with cache flushes `(fence, value, flush flags)`: our work is
+/// coherent when it has run, so a plain signal.
+extern "system" fn signal_x(this: This, fence: This, value: u64, _flush: u32) -> HRESULT {
+    signal(this, fence, value)
+}
+
+/// TLB invalidation and kickoff: nothing to do for work run on the host.
+extern "system" fn nothing(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -1272,7 +1293,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 19] = [
+const METHODS: [(usize, *const ()); 23] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1283,6 +1304,10 @@ const METHODS: [(usize, *const ()); 19] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (17, clock_calibration as *const ()),    // 0x88
+    (23, signal_x as *const ()),             // 0xb8 SignalX
+    (24, nothing as *const ()),              // 0xc0 invalidate the graphics TLB
+    (25, nothing as *const ()),              // 0xc8 KickoffX
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
@@ -1321,6 +1346,12 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
+    }
+    if newer {
+        // The two methods newer layouts add before Signal: InsertGpuMarker
+        // and InsertTimingMarker, profiler markers.
+        f[14] = marker as *const ();
+        f[15] = marker as *const ();
     }
     f
 }
@@ -1398,6 +1429,25 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    /// The newer layout's console slots past the PC ones that the title may
+    /// call: none of them answers "not implemented".
+    #[test]
+    fn newer_queue_slots_past_the_pcs_are_answered() {
+        let new = queue_table(true);
+        assert_eq!(new[0x70 / 8], marker as *const ()); // InsertGpuMarker
+        assert_eq!(new[0x78 / 8], marker as *const ()); // InsertTimingMarker
+        assert_eq!(new[0x98 / 8], clock_calibration as *const ());
+        assert_eq!(new[0xc8 / 8], signal_x as *const ()); // SignalX
+        assert_eq!(new[0xd0 / 8], nothing as *const ()); // the graphics TLB
+        assert_eq!(new[0xd8 / 8], nothing as *const ()); // KickoffX
+        assert_eq!(new[0xe0 / 8], desc as *const ());
+        assert_eq!(new[0x128 / 8], wait_x as *const ());
+        let (mut gpu, mut cpu) = (0u64, 0u64);
+        assert_eq!(clock_calibration(std::ptr::null(), &mut gpu, &mut cpu), S_OK);
+        assert!(gpu != 0 || cpu != 0);
+        assert_eq!(clock_calibration(std::ptr::null(), std::ptr::null_mut(), &mut cpu), E_INVALIDARG);
     }
 
     #[test]

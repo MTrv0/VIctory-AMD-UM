@@ -564,7 +564,9 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 and one list per group; 5 the entry's f32
+        // denormal mode where one is asked for ([`super::f32_denorm`]).
+        let denorm = super::f32_denorm();
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -578,9 +580,18 @@ impl Module {
             }
             w.record(3, &r);
         }
+        if let Some(mode) = denorm {
+            // A string attribute (kind 4) on the function: key, 0, value, 0.
+            let mut r = vec![5, 0xFFFF_FFFF, 4];
+            r.extend(chars("fp32-denorm-mode"));
+            r.push(0);
+            r.extend(chars(mode));
+            r.push(0);
+            w.record(3, &r);
+        }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        for id in 1..=if denorm.is_some() { 5 } else { 4 } {
             w.record(2, &[id]);
         }
         w.exit();
@@ -646,7 +657,12 @@ impl Module {
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,
             // visibility, gc, unnamed_addr, prologue, dllstorage, comdat, prefix]
-            let attr = f.attr.map_or(0, |a| a as u64);
+            let attr = match f.attr {
+                Some(a) => a as u64,
+                // (the entry, the one function with a body)
+                None if f.body && denorm.is_some() => 5,
+                None => 0,
+            };
             w.record(
                 8,
                 &[

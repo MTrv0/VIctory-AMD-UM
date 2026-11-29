@@ -1608,6 +1608,29 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_CS_DERIVATIVES=1`: a compute program's samples with an implicit
+/// level (`image_sample`, `image_sample_b`: in the title nearly all in the
+/// ray-tracing material resolves and the deferred apply passes) take the
+/// gradients the console's hardware forms from each quad of lanes
+/// ([`Lower::lane_gradients`]) instead of reading level 0. Off by default:
+/// untried in a game run, and it changes the picture (toward the console's
+/// level choice). Part of the translation: the shader cache keys on it
+/// (`victory-gpu`'s does, while it is on).
+pub(crate) fn cs_derivatives_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CS_DERIVATIVES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CS_DERIVATIVES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`cs_derivatives_on`], for its thread only.
+    pub(super) static TEST_CS_DERIVATIVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -1994,6 +2017,17 @@ impl<'a> Lower<'a> {
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
                     || selects_on_mask_data(x.st, i)
+                    // (gradients from the quad of lanes, `lane_gradients`: every
+                    // form the implicit-level sample takes below)
+                    || cs_derivatives_on()
+                        && matches!(
+                            n,
+                            "image_sample"
+                                | "image_sample_o"
+                                | "image_sample_cl"
+                                | "image_sample_b"
+                                | "image_sample_b_cl"
+                        )
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
@@ -5782,6 +5816,55 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// The gradients (x of each coordinate, then y; 6 values) a compute
+    /// program's implicit-level sample takes on the console, where the
+    /// hardware forms them per quad of lanes (4n..4n+3, laid out 2 x 2):
+    /// lane 1 minus lane 0 across, lane 2 minus lane 0 down, the same for
+    /// all four. With `bias`, scaled by 2^bias (the level moves by it).
+    /// None without `VICTORY_CS_DERIVATIVES=1` ([`cs_derivatives_on`]),
+    /// outside compute, and for cubes (whose gradients are of the face
+    /// coordinates): those read level 0 as before.
+    // shortcut: a lane of the quad that does not run at the sample (it left
+    // by a branch) gives what the host's lane read gives there; the console
+    // reads that lane's stale register.
+    fn lane_gradients(
+        &mut self,
+        kind: u32,
+        spatial: usize,
+        cs: &[V],
+        bias: Option<V>,
+    ) -> Result<Option<Vec<V>>, Why> {
+        if !cs_derivatives_on() || self.s.mesh.is_some() || self.s.threads.is_none() || kind == 5 {
+            return Ok(None);
+        }
+        self.cross_lane(true)?;
+        let c = self.cur;
+        let lane = self.lane_index();
+        let not3 = self.s.m.i32(!3);
+        let base = self.s.m.bin(c, Bin::And, lane, not3);
+        let (one, two) = (self.s.m.i32(1), self.s.m.i32(2));
+        let across = self.s.m.bin(c, Bin::Or, base, one);
+        let down = self.s.m.bin(c, Bin::Or, base, two);
+        let scale = bias.map(|b| self.unary(21, b)); // 2^bias
+        // The coordinates a texture has none of stay undefined (as DXIL wants).
+        let mut g = vec![self.s.m.undef(self.s.t.f32); 6];
+        for k in 0..spatial.min(3) {
+            let x = self.as_int(cs[k]);
+            let [x0, x1, x2] = [base, across, down].map(|at| {
+                let r = self.read_lane(x, at);
+                self.as_float(r)
+            });
+            for (slot, far) in [(k, x1), (3 + k, x2)] {
+                let mut d = self.s.m.bin(c, Bin::Sub, far, x0);
+                if let Some(s) = scale {
+                    d = self.s.m.bin(c, Bin::Mul, d, s);
+                }
+                g[slot] = d;
+            }
+        }
+        Ok(Some(g))
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -6839,9 +6922,18 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let n = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(n);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // SCC is the carry out of the sum taken in 64 bits, not
+                // whether the result is zero: set where the shift moves a
+                // bit past bit 31 or the 32-bit add wraps.
+                let (back, z) = (self.s.m.i32(32 - n), self.s.m.i32(0));
+                let out = self.s.m.bin(c, Bin::LShr, a, back);
+                let shifted_out = self.s.m.cmp(c, pred::NE, out, z);
+                let wrapped = self.s.m.cmp(c, pred::IULT, r, t);
+                (r, Some(self.s.m.bin(c, Bin::Or, shifted_out, wrapped)))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -9636,14 +9728,37 @@ impl<'a> Lower<'a> {
                 if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
                     a = self.unary(27, a);
                 }
-                // D3D's conversions saturate and give 0 for NaN, as the
-                // hardware does (checked on the RX 6700 XT and WARP).
+                // The console saturates a number out of range (infinities
+                // too) and gives 0 for NaN. D3D's conversions do as well on
+                // the cards checked, but in DXIL's own terms a conversion of
+                // a number out of range is undefined and a driver may fold
+                // it with what follows, so the range is made explicit: NaN
+                // to 0, the value clamped to the largest float below the
+                // integer range, and a number past that bound takes the
+                // range's top after the cast (2^31 and +inf give 0x7fffffff,
+                // not the bound's 0x7fffff80).
+                let (low, high, top) = if name == "v_cvt_u32_f32" {
+                    (0.0f32, 4_294_967_040.0f32, u32::MAX)
+                } else {
+                    (-2_147_483_648.0f32, 2_147_483_520.0f32, i32::MAX as u32)
+                };
+                let nan = self.is_nan_f32(a);
+                let low = self.s.m.f32(low.to_bits());
+                let high = self.s.m.f32(high.to_bits());
+                let t = self.binary(35, a, low);
+                let t = self.binary(36, t, high);
+                let zero = self.s.m.f32(0);
+                let c = self.cur;
+                let over = self.s.m.cmp(c, pred::OGT, a, high);
+                a = self.s.m.select(c, nan, zero, t);
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let top = self.s.m.i32(top);
+                let r = self.s.m.select(c, over, top, r);
                 int(self, r)
             }
             "v_cvt_f32_f64" => {
@@ -9724,9 +9839,14 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                // With `VICTORY_F16_NEAREST=1` rounded as the 16-bit VOP
+                // operations are; else the host's conversion as before.
+                let h = if f16_nearest_on() {
+                    self.round_half(r, true)
+                } else {
+                    self.s
+                        .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r])
+                };
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -9993,7 +10113,13 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
+                // The console ignores EXEC here (the lane is written outside
+                // it too, so the write is unguarded and every other lane takes
+                // its own old value) and reads the select's low 5 bits on
+                // waves of 32, 6 on waves of 64.
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let bits = self.s.m.i32(if self.x.native.wave64 { 63 } else { 31 });
+                let lane = self.s.m.bin(c, Bin::And, lane, bits);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
@@ -10008,7 +10134,7 @@ impl<'a> Lower<'a> {
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                self.write_i(inst, r, None)
             }
             "v_readfirstlane_b32"
                 if inst
@@ -10923,8 +11049,14 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                // With `VICTORY_F16_NEAREST=1` rounded as the 16-bit VOP
+                // operations are; else the host's conversion as before.
+                if f16_nearest_on() {
+                    self.round_half(f, true)
+                } else {
+                    self.s
+                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                }
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -12458,12 +12590,18 @@ impl<'a> Lower<'a> {
                 // driver does with it is its own affair.
                 // shortcut: such a sample reads level 0 (a bias: that
                 // level). The console takes derivatives from neighbouring
-                // lanes there; compute them from the lanes if a resolve
-                // shows the wrong mip.
+                // lanes there; `VICTORY_CS_DERIVATIVES=1`
+                // ([`Self::lane_gradients`]) takes them from the lanes too.
                 60 if !self.s.pixel => {
                     args.extend(&os);
-                    args.push(self.s.m.f32(0));
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    if let Some(g) = self.lane_gradients(kind, spatial, &cs, None)? {
+                        args.extend(g);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                    } else {
+                        args.push(self.s.m.f32(0));
+                        call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    }
                 }
                 60 => {
                     if offset_word {
@@ -12506,6 +12644,10 @@ impl<'a> Lower<'a> {
                     if self.s.pixel {
                         args.extend([bias, clamp]);
                         call_sample(self, "sampleBias.f32", 61, &args, &mut gathered)
+                    } else if let Some(g) = self.lane_gradients(kind, spatial, &cs, Some(bias))? {
+                        args.extend(g);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
                     } else {
                         // As above: the bias is the level.
                         args.push(bias);
@@ -12737,6 +12879,12 @@ impl<'a> Lower<'a> {
                     _ => p[0],
                 })
                 .collect();
+        }
+        // A diagnostic (`super::zero_mip_loads`): the program's level reads
+        // give zeros, as if the texture read held nothing.
+        if name == "image_load_mip" && super::zero_mip_loads() {
+            let zero = self.s.m.i32(0);
+            xs.iter_mut().for_each(|x| *x = zero);
         }
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);

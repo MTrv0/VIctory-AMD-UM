@@ -805,6 +805,27 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// The decoder thread's priorities to ask for, in order, the next asked only
+/// if the one before is refused: "highest" (2), as before;
+/// `VICTORY_XMA_PRIORITY=time-critical`: "time critical" (15), then
+/// "highest". With the title's priorities as it sets them
+/// (`VICTORY_TITLE_PRIORITIES=0`, play.ps1) its eight job workers run at
+/// "highest" too and share the processors with the decoder; in a fork whose
+/// submitting thread was also there the sound was reported to cut out with
+/// the frame rate. "Time critical" is above all of them; one decoding pass
+/// that runs long (the log's "slow XMA decoding pass", 4 ms or more) then
+/// holds a processor that long against everything below it. Off until it
+/// is heard in a run here.
+#[cfg(any(windows, test))]
+fn xma_priorities(asked: Option<&str>) -> &'static [i32] {
+    const HIGHEST: i32 = 2;
+    const TIME_CRITICAL: i32 = 15;
+    match asked.map(str::trim) {
+        Some("time-critical") => &[TIME_CRITICAL, HIGHEST],
+        _ => &[HIGHEST],
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -815,14 +836,21 @@ fn wake_decoder() {
                 .name("victory XMA decoder".into())
                 .spawn(|| {
                     // Run above GPU submitting/helper threads (ABOVE_NORMAL) so
-                    // high CPU load at low FPS never starves XMA ring refills.
+                    // high CPU load at low FPS never starves XMA ring refills
+                    // ([`xma_priorities`]).
                     #[cfg(windows)]
                     {
                         use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                            GetCurrentThread, GetThreadPriority, SetThreadPriority,
                         };
+                        let asked = std::env::var("VICTORY_XMA_PRIORITY").ok();
                         // SAFETY: sets only this audio decoder thread's priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        let set = xma_priorities(asked.as_deref())
+                            .iter()
+                            .any(|&p| unsafe { SetThreadPriority(GetCurrentThread(), p) } != 0);
+                        // SAFETY: this thread's own handle.
+                        let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+                        tracing::info!(set, priority, "XMA decoder thread priority (2 highest, 15 time critical; VICTORY_XMA_PRIORITY)");
                     }
                     loop {
                         xma().pump();
@@ -1086,6 +1114,21 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "Highest" unless "time critical" is asked for, and then "highest" if
+    /// that is refused.
+    #[test]
+    fn the_decoder_priority_is_highest_unless_asked() {
+        assert_eq!(xma_priorities(None), [2]);
+        assert_eq!(xma_priorities(Some("highest")), [2]);
+        assert_eq!(xma_priorities(Some("loud")), [2]);
+        assert_eq!(xma_priorities(Some(" time-critical ")), [15, 2]);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL};
+            assert_eq!(xma_priorities(Some("time-critical")), [THREAD_PRIORITY_TIME_CRITICAL, THREAD_PRIORITY_HIGHEST]);
+        }
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {

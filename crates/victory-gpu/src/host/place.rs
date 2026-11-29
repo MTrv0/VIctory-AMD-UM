@@ -122,6 +122,42 @@ pub(super) enum Waits {
 /// done in this order: `VICTORY_PLACED_READERS=0` counts those as well, as
 /// before.)
 pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
+    read_by_steps(runs, written, |_, _| false, true, true) > 0
+}
+
+/// Whether what is done on the card for a submission in front of its lists
+/// (`card_steps`) leaves the wait that its copies at their place are due
+/// ([`read_by`]) to the steps that remain on the CPU (`VICTORY_PLACED_STEPS=1`;
+/// off by default: such a submission waits for nothing, as before).
+///
+/// A fill that flights are in the way of is done on the card, and with that
+/// the submission goes on with no wait of any kind (`late_blocked` is not
+/// asked once steps are taken). What is done on the card is compared with
+/// what a copy at its place reads and writes, but the steps left to the CPU
+/// are not: behind a copy whose source a flight writes and whose destination
+/// none does, a fill, a texture or a step of ours reads the destination in
+/// title memory, which gets the copy only when its flight lands.
+pub(super) fn steps_wait() -> bool {
+    crate::asked_on!("VICTORY_PLACED_STEPS")
+}
+
+/// [`read_by`] without the steps `done` elsewhere (the list, the place in
+/// it), counting every step on the CPU that reads what a copy at its place
+/// ahead of it writes, not only the first; not counted by kind on the frame
+/// line ([`READERS`] stays [`read_by`]'s).
+pub(super) fn readers_but(runs: &[&HostList], written: &[(usize, usize)], done: impl Fn(&HostList, usize) -> bool) -> usize {
+    read_by_steps(runs, written, done, false, false)
+}
+
+/// [`read_by`] and [`readers_but`]: the readers found, the first alone if
+/// `first`; `tally`: counted by kind in [`READERS`].
+fn read_by_steps(
+    runs: &[&HostList],
+    written: &[(usize, usize)],
+    done: impl Fn(&HostList, usize) -> bool,
+    tally: bool,
+    first: bool,
+) -> usize {
     static ALL: OnceLock<bool> = OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -134,8 +170,15 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
             join_ranges(&mut ranges, placed);
         }
     }
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| {
+    let mut found = 0;
+    for list in runs {
+        let steps = &list.deferred().copies;
+        for (i, step) in steps.iter().enumerate() {
+            // (Done on the card, not on the CPU: it reads what it should.
+            // A copy at its place is never taken, and still adds its range.)
+            if !matches!(step, Step::Placed(_)) && done(list, i) {
+                continue;
+            }
             // What reads, by kind ([`READERS`]).
             let (read, kind) = match step {
                 Step::Placed(p) => {
@@ -156,13 +199,19 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
                 _ => (false, 0),
             };
             #[cfg(feature = "diagnostics")]
-            if read {
+            if read && tally {
                 READERS[kind].fetch_add(1, Ordering::Relaxed);
             }
-            let _ = kind;
-            read
-        })
-    })
+            let _ = (kind, tally);
+            if read {
+                found += 1;
+                if first {
+                    return found;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Diagnostics: the steps found reading what a copy at its place writes

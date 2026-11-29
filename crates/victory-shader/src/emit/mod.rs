@@ -88,6 +88,8 @@ mod cube_lod_tests;
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+#[cfg(all(test, windows))]
+mod isa_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
@@ -106,6 +108,8 @@ mod probe_tests;
 mod quad_mask_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
+#[cfg(all(test, windows))]
+mod typed_half_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
@@ -239,6 +243,68 @@ static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
 /// counted: a first run with the switch on translates every program anew.)
 pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`f32_denorm`] for the tests of one thread.
+    pub(crate) static F32_DENORM_FOR_TESTS: std::cell::Cell<Option<Option<&'static str>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The f32 denormal mode a translation declares (DXIL's `fp32-denorm-mode`
+/// on the entry), `VICTORY_F32_DENORM`: unset, none (DXIL's "any": the
+/// driver picks, as before); `ftz` flushes them as the console does (the
+/// title's programs all run with MODE 0xC0: f32 denormals flushed on input
+/// and output, f16 and f64 ones kept); `preserve` keeps them. Off by
+/// default: one run with it tells whether the driver's choice is behind a
+/// black or NaN fault. Part of the translation: the shader cache keys on it
+/// (`victory-gpu`'s does, while it is set).
+pub fn f32_denorm() -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(mode) = F32_DENORM_FOR_TESTS.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| f32_denorm_of(std::env::var("VICTORY_F32_DENORM").ok().as_deref()))
+}
+
+/// Whether compute samples with an implicit level take their gradients from
+/// the quad of lanes (`VICTORY_CS_DERIVATIVES=1`, off by default; the
+/// lowering's `cs_derivatives_on`). Part of the translation: the shader
+/// cache keys on it while it is on.
+pub fn cs_derivatives() -> bool {
+    lower::cs_derivatives_on()
+}
+
+thread_local! {
+    static ZERO_MIP_LOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A diagnostic: while `f` translates, every `image_load_mip` gives zeros
+/// (`victory-gpu`'s `VICTORY_ZERO_MIP_LOADS` names the programs, which are
+/// then translated anew each run and never cached). The title's culling
+/// programs read their depth pyramid so; zeros there (the far plane with
+/// reversed depth) say nothing is in front of anything, which tells
+/// occlusion culling from streaming as the cause of a prop that pops.
+pub fn with_zero_mip_loads<T>(f: impl FnOnce() -> T) -> T {
+    let was = ZERO_MIP_LOADS.replace(true);
+    let out = f();
+    ZERO_MIP_LOADS.set(was);
+    out
+}
+
+fn zero_mip_loads() -> bool {
+    ZERO_MIP_LOADS.get()
+}
+
+/// [`f32_denorm`] of a switch's value. Pure, for testing.
+pub(crate) fn f32_denorm_of(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim) {
+        Some("ftz") => Some("ftz"),
+        Some("preserve") => Some("preserve"),
+        _ => None,
+    }
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -659,6 +725,91 @@ fn with_no_vignette<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+thread_local! {
+    /// Whether [`translate_plain`] patches out the PostFX screen overlay
+    /// branch ([`find_postfx_overlay_branch`]).
+    static NO_OVERLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the PostFX vignette and/or screen overlay patched out, put
+/// back afterwards even if `f` panics: were the panic caught further up, a
+/// mark left set would strip the next plain translation of the same thread,
+/// cached under the plain key (as [`with_table_uint16`] does).
+pub fn with_postfx_strips<R>(vignette: bool, overlay: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_VIGNETTE.set(self.0);
+            NO_OVERLAY.set(self.1);
+        }
+    }
+    let _restore = Restore(NO_VIGNETTE.replace(vignette), NO_OVERLAY.replace(overlay));
+    f()
+}
+
+/// The PostFX composite's screen overlay (`VICTORY_NO_SCREEN_OVERLAY=1`): in
+/// `PS_Composite_97148495`, after the night tint, a whole-screen texture is
+/// sampled at the pixel's place (its window from the constants at 1168,
+/// 0x490) and blended over the colour by the weight at 1164 (0x48c), whose
+/// dword it loads with the three before it at 1152 (0x480):
+/// `s_buffer_load_dwordx4 s[d:d+3], _, offset=1152` ... `s_cmp_eq_u32
+/// s[d+3], 0` ... `s_cbranch_scc1` over the blend. Returns the branch's byte
+/// offset and an unconditional `s_branch` to the same place, so the blend
+/// is always left out (as when the title's weight is 0). Between the compare
+/// and the branch only vector instructions and waits may come (nothing else
+/// writes SCC).
+fn find_postfx_overlay_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+    use crate::gfx10::{self, Fields, Operand};
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let load = insns.iter().position(|i| {
+        i.name() == Some("s_buffer_load_dwordx4")
+            && matches!(i.fields(native.wave64), Fields::Smem { data: Some(Operand::Scalar { dwords: 4, .. }), offset: 1152, .. })
+    })?;
+    let Fields::Smem { data: Some(Operand::Scalar { code: d, .. }), .. } = insns[load].fields(native.wave64) else {
+        return None;
+    };
+    let weight = [Operand::Scalar { code: d.saturating_add(3), dwords: 1 }, Operand::Const(128)];
+    let cmp = load
+        + insns[load..].iter().position(|i| {
+            i.name() == Some("s_cmp_eq_u32") && matches!(i.fields(native.wave64), Fields::Sop { ref src, .. } if src.as_slice() == weight)
+        })?;
+    for i in &insns[cmp + 1..] {
+        match i.name() {
+            Some("s_cbranch_scc1") => {
+                let word = *i.words.first()?;
+                return Some((i.offset, 0xbf82_0000 | (word & 0xffff)));
+            }
+            Some(name) if name.starts_with("v_") || name == "s_waitcnt" || name == "s_nop" => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `container` is a PostFX composite pixel program carrying the
+/// screen overlay ([`find_postfx_overlay_branch`]).
+pub fn is_postfx_overlay_container(container: &[u8]) -> bool {
+    if container.len() > 16_384 || !container.windows(9).any(|w| w == b"Composite") {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs
+        .iter()
+        .find(|p| p.stage == HwStage::Ps)
+        .is_some_and(|p| find_postfx_overlay_branch(p).is_some())
+}
+
 /// Finds the title's shared `ApplyVignette` guard in `PS_Composite*_97148495`
 /// and `PS_LateComposite_f0b98a13`:
 /// `s_buffer_load_dwordx4 s[d:d+3], _, offset=544` -> `s_waitcnt` ->
@@ -873,6 +1024,11 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         })?;
     if NO_VIGNETTE.get()
         && let Some((at, word)) = find_postfx_vignette_branch(&native)
+    {
+        native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    if NO_OVERLAY.get()
+        && let Some((at, word)) = find_postfx_overlay_branch(&native)
     {
         native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
@@ -1606,6 +1762,60 @@ mod tests {
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
+
+    /// A pixel program of `words` (no inputs), for the PostFX finders.
+    fn ps_of(words: &[u32]) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 2,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// The screen overlay's guard: the load of the dwords at 1152, the
+    /// compare of the fourth with 0, vector work and waits, then the branch
+    /// over the blend, made unconditional to the same place. Anything else
+    /// that may write SCC between the compare and the branch, a load at
+    /// another offset, or a compare of another register is not taken.
+    #[test]
+    fn the_overlay_guard_is_found_and_only_it() {
+        let words = |load_offset: u32, cmp: u32, between: u32| {
+            [
+                0xF428_0200,
+                0xFA00_0000 | load_offset, // s_buffer_load_dwordx4 s[8:11], s[0:3], offset
+                0xBF8C_C07F,               // s_waitcnt lgkmcnt(0)
+                cmp,                       // s_cmp_eq_u32 s11, 0
+                between,
+                0xBF85_0001, // s_cbranch_scc1 1 (over the blend)
+                0x7E02_02F2, // v_mov_b32 v1, 1.0 (the blend)
+                0xBF81_0000, // s_endpgm
+            ]
+        };
+        let cmp = 0xBF06_800B;
+        let v_mov = 0x7E00_02F2; // v_mov_b32 v0, 1.0
+        let s_mov = 0xBE80_0380; // s_mov_b32 s0, 0
+        assert_eq!(find_postfx_overlay_branch(&ps_of(&words(1152, cmp, v_mov))), Some((20, 0xBF82_0001)));
+        assert_eq!(find_postfx_overlay_branch(&ps_of(&words(1152, cmp, s_mov))), None);
+        assert_eq!(find_postfx_overlay_branch(&ps_of(&words(544, cmp, v_mov))), None);
+        assert_eq!(find_postfx_overlay_branch(&ps_of(&words(1152, 0xBF06_800A, v_mov))), None);
+        // Nor the vignette's guard, nor the overlay's by the vignette's finder.
+        assert_eq!(find_postfx_vignette_branch(&ps_of(&words(1152, cmp, v_mov))), None);
+    }
+
+    /// The PostFX marks are put back after a translation, even one that
+    /// panics.
+    #[test]
+    fn the_postfx_strips_are_put_back() {
+        with_postfx_strips(true, true, || assert!(NO_VIGNETTE.get() && NO_OVERLAY.get()));
+        assert!(!NO_VIGNETTE.get() && !NO_OVERLAY.get());
+        let panicked = std::panic::catch_unwind(|| with_postfx_strips(false, true, || panic!("a translation that panics")));
+        assert!(panicked.is_err());
+        assert!(!NO_VIGNETTE.get() && !NO_OVERLAY.get());
+    }
 
     /// A pixel shader writing SV_StencilRef (channel y of `exp mrtz`).
     /// DXC sets ShaderFlags.StencilRef (bit 11) for a pixel shader whose

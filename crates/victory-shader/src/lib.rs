@@ -47,7 +47,17 @@ pub mod structure;
 /// (`HostShader::half_views`, also in the cache's record); so does a format
 /// load read only as halves. `VICTORY_HALF_VIEWS=0` has a cache key of its
 /// own.
-pub const TRANSLATOR_VERSION: u32 = 7;
+///
+/// 8: `v_writelane_b32` writes its lane outside EXEC too and masks the lane
+/// select to the wave; `s_lshl1..4_add_u32` set SCC to the carry out of the
+/// 64-bit sum; `v_cvt_i32/u32/flr_i32/rpi_i32_f32` saturate in the DXIL
+/// itself (NaN to 0, a number past the range to its top) instead of leaning
+/// on the driver's conversion; with `VICTORY_F16_NEAREST=1` the f16 results of
+/// `v_pk_*` float operations and `v_fma_mixlo/hi_f16` round as the 16-bit VOP
+/// operations do. `VICTORY_F32_DENORM` and `VICTORY_CS_DERIVATIVES` are in
+/// the cache key only while set; the programs `VICTORY_ZERO_MIP_LOADS` names
+/// are never cached.
+pub const TRANSLATOR_VERSION: u32 = 8;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

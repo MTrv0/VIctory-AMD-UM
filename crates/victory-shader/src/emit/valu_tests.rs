@@ -142,6 +142,12 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_with(body, threads, lds_bytes, &[])
+}
+
+/// [`build_cs`] with more resources in the table after the result's UAV
+/// (`more`: their used-resource entries; `body` loads their descriptors).
+pub(super) fn build_cs_with(body: &[u32], threads: u32, lds_bytes: u32, more: &[UsedResource]) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -187,7 +193,10 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             dwords: 4,
             user_data: 4,
             slot: 1,
-        }],
+        }]
+        .into_iter()
+        .chain(more.iter().copied())
+        .collect(),
         io: StageIo::Cs(ComputeIo {
             rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
             threads: [threads, 1, 1],
@@ -1338,6 +1347,59 @@ fn v_cvt_u16_and_i16_f16_saturate() {
                 "{backend}: {what}({:#06x}) = {got:#010x}, want {want:#06x}",
                 cases[i].0,
             );
+        });
+    }
+}
+
+/// Past the 32-bit range (+inf included) the conversions give the range's
+/// top, 0xffffffff and 0x7fffffff (out-of-range values saturate on the
+/// console), not the largest float below it converted (0xffffff00,
+/// 0x7fffff80); NaN gives 0.
+#[test]
+fn v_cvt_u32_and_i32_f32_saturate_to_the_top() {
+    let cases: &[(f32, u32, u32)] = &[
+        // (input, u32 result, i32 result)
+        (4_294_967_040.0, 0xFFFF_FF00, 0x7FFF_FFFF),
+        (4_294_967_296.0, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (2_147_483_520.0, 0x7FFF_FF80, 0x7FFF_FF80),
+        (2_147_483_648.0, 0x8000_0000, 0x7FFF_FFFF),
+        (3.0e38, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (f32::INFINITY, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (f32::NEG_INFINITY, 0, 0x8000_0000),
+        (-2_147_483_648.0, 0, 0x8000_0000),
+        (-3.0e38, 0, 0x8000_0000),
+        (f32::NAN, 0, 0),
+        (-1.5, 0, 0xFFFF_FFFF),
+        (1.5, 1, 1),
+    ];
+    for (op, what, pick) in [(0x007u16, "v_cvt_u32_f32", 0usize), (0x008, "v_cvt_i32_f32", 1)] {
+        let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|c| [c.0.to_bits(), 0, 0, 0]).collect();
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            let want = if pick == 0 { cases[i].1 } else { cases[i].2 };
+            assert_eq!(got, want, "{backend}: {what}({}) = {got:#010x}, want {want:#010x}", cases[i].0);
+        });
+    }
+}
+
+/// `VICTORY_F32_DENORM`: a translation declaring `ftz` flushes an f32
+/// denormal result to zero, as the console's MODE does; one declaring
+/// `preserve` keeps it. (Unset, the driver picks: not checked.) The DXIL
+/// with the attribute is validated by `lower_cs` where the validator is.
+#[test]
+fn f32_denormal_mode_is_declared_with_the_switch() {
+    assert_eq!(super::f32_denorm_of(None), None);
+    assert_eq!(super::f32_denorm_of(Some(" ftz ")), Some("ftz"));
+    assert_eq!(super::f32_denorm_of(Some("preserve")), Some("preserve"));
+    assert_eq!(super::f32_denorm_of(Some("any")), None);
+    // v_mul_f32 v0, v1, v1 of 2^-64: 2^-128, a denormal (0x00200000).
+    let input = (-64.0f32).exp2().to_bits();
+    for (mode, want) in [("ftz", 0u32), ("preserve", 0x0020_0000)] {
+        super::F32_DENORM_FOR_TESTS.set(Some(Some(mode)));
+        let shader = build_valu_cs(&[vop2(0x08, 0, vgpr(1), 1)]);
+        super::F32_DENORM_FOR_TESTS.set(None);
+        run_cases(&shader, &[[input, 0, 0, 0]], |backend, _, _, got| {
+            assert_eq!(got, want, "{backend}, {mode}: {got:#010x}, want {want:#010x}");
         });
     }
 }

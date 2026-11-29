@@ -454,9 +454,24 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 // For the light probe (`crate::lightprobe`): sampled pixels, and the sums of
-// what the title's resolve left, what was found and what was written.
+// what the title's resolve left, what was found and what was written (bytes
+// 0 to 15); with OWN_LIGHT the title's own light (TALLY, TITLE_AT).
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+#ifdef OWN_LIGHT
+// Where in `stats` the title's own light is tallied, in how many octaves,
+// and where its median is (`VICTORY_AMBIENT_OWN_LIGHT`).
+#define TALLY 64
+#define BINS 32
+#define TITLE_AT 192
+// The title's own light this frame: the median of what its resolve left on
+// the surfaces seen (0 indoors, where it leaves black; out of doors the
+// sky's light, whichever way the camera looks).
+float title_light() {
+    return asfloat(stats.Load(TITLE_AT));
+}
+#endif
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -560,6 +575,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+#ifdef OWN_LIGHT
+    // Nor less than a multiple of the title's own light: out of doors the
+    // sky's, which the screen may not show.
+    cap = max(cap, air * title_light());
+#endif
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -624,7 +644,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(HOLD)
+#if defined(RAISE) || defined(HOLD) || defined(TITLE)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -637,6 +657,55 @@ uint pack(float3 c) {
     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+#endif
+
+#ifdef TITLE
+// The title's own light: what its resolve left, tallied by octaves of
+// brightness at four places around each of the 160x90 points (not the sky,
+// not what `raise` takes for garbage), in `stats` from TALLY; then its median
+// at TITLE_AT, with how many places were tallied, and the tally cleared for
+// the next frame.
+bool garbage(float3 c) {
+    return (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) || c.g < 0.25 * max(c.r, c.b);
+}
+[RootSignature(RS)]
+[numthreads(8, 2, 1)]
+void tally(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    float2 cell = size / float2(PX, PY);
+    for (uint k = 0; k < 4; k++) {
+        int2 p = int2((float2(at.xy) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
+        if (seen(p, size).z > 900.0) continue;
+        float3 c = unpack(light[p]);
+        if (garbage(c)) continue;
+        float l = dot(c, LUMA);
+        uint bin = l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
+        uint ignored;
+        stats.InterlockedAdd(TALLY + 4 * bin, 1, ignored);
+    }
+}
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void typical() {
+    uint all = 0;
+    for (uint i = 0; i < BINS; i++) all += stats.Load(TALLY + 4 * i);
+    // (Fewer than 64 places: the view is sky, or nothing is known.)
+    float middle = float(all) * 0.5, before = 0.0, t = 0.0;
+    if (all >= 64) {
+        for (uint j = 0; j < BINS; j++) {
+            float n = float(stats.Load(TALLY + 4 * j));
+            if (before + n >= middle) {
+                // Within the octave by the share below the middle; the
+                // lowest octave is black.
+                t = j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / max(n, 1.0)));
+                break;
+            }
+            before += n;
+        }
+    }
+    stats.Store2(TITLE_AT, uint2(asuint(t), all));
+    for (uint k = 0; k < BINS; k++) stats.Store(TALLY + 4 * k, 0);
 }
 #endif
 
@@ -665,6 +734,10 @@ void hold(uint3 at : SV_DispatchThreadID) {
         around = lerp(around, cells[CELLS].rgb, 0.2);
     }
     float top = most * dot(around, LUMA);
+#ifdef OWN_LIGHT
+    // No less than `most` times the title's own typical light either.
+    top = max(top, most * title_light());
+#endif
     float3 c = unpack(light[at.xy]);
     float has = dot(c, LUMA);
     if (has > top) light[at.xy] = pack(c * (top / has));
@@ -749,6 +822,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
+#ifdef OWN_LIGHT
+    // The title's own light decides (`VICTORY_AMBIENT_OWN_LIGHT`): its
+    // typical light this frame (the median, [`title_light`]), counted for as
+    // much as it can be true: for `fresh` seconds after the light around
+    // jumped not at all at first, as its history holds the place before.
+    float typical = title_light() * (fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0);
+    // What it left counts up to the bound's multiple of the estimate or
+    // `most` times its typical light, whichever is more: out of doors its
+    // light is the sky's whichever way the camera looks, and the estimate is
+    // only what the screen shows (dark asphalt when looking down), so it
+    // alone does not bound it. Only what stands out of both is garbage.
+    was = min(was, max(found * bound, typical * most));
+    float top = max(max(dot(found, LUMA) * bound, typical * most), 1e-6);
+    float has = dot(was, LUMA);
+    was *= min(1.0, top / max(has, 1e-6));
+    // Raised only where the title's light is missing: by the share of the
+    // estimate its typical light does not give (all of it indoors, where it
+    // leaves black), and at pixels far below its typical light (blocks it
+    // left black).
+    float estimate = max(dot(found, LUMA), 1e-6);
+    float lack = saturate(1.0 - typical / estimate);
+    float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, left / typical) : 1.0;
+    float3 written = max(was, found * least * max(lack, hole));
+#else
     // No colour gets more than the bound gives the whole: by brightness
     // alone, which is mostly green, a value with little green was let
     // through up to 55 times the estimate in blue and 19 in red.
@@ -757,6 +854,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found * least);
+#endif
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -776,8 +874,73 @@ const POINT_BYTES: u64 = 160 * 90 * 48;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
+/// Whether the title's own light decides the bound and the raise
+/// (`VICTORY_AMBIENT_OWN_LIGHT=1`; off by default; A/B-able; from another
+/// line's 8236863).
+///
+/// The estimate is the mean of what the screen shows. Out of doors, looking
+/// down at the road, it falls to dark asphalt while the title's probes still
+/// hold the sky's light, and bounding that light by four times the estimate
+/// darkens car, road and trucks. With the switch, each frame the title's
+/// resolve is tallied at the 160x90 points (four places each, not the sky,
+/// not what the raise takes for garbage) and its median taken: its typical
+/// light, about 0 indoors (where it leaves black) and the sky's light out of
+/// doors whichever way the camera looks. Then
+/// - the bound is `most` times the estimate or the typical light, whichever
+///   is more, so the title's own light out of doors is no longer cut by a
+///   darker view;
+/// - the raise to the estimate is by the share of the estimate the typical
+///   light does not give, and at pixels far below the typical light (5 to 25
+///   % of it): out of doors, surfaces the title lit already are not raised;
+/// - the air's bound (`VICTORY_AMBIENT_AIR`) and the reflections' hold
+///   (`VICTORY_AMBIENT_REFLECT`) are never below their multiple of it.
+///
+/// Indoors (typical light 0) every pass gives what it gave before.
+fn own_light() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_AMBIENT_OWN_LIGHT") {
+        return on;
+    }
+    own_light_set()
+}
+
+fn own_light_set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_OWN_LIGHT").is_some_and(|v| v == "1"))
+}
+
+/// Whether the passes of [`own_light`] are made: it is set, or changes while
+/// the title runs.
+fn own_light_made() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_AMBIENT_OWN_LIGHT").is_some() {
+        return true;
+    }
+    own_light_set()
+}
+
+/// The passes of [`own_light`]: the tally and its median, and the raise, the
+/// air's bound and the reflections' hold that read it.
+struct Own {
+    tally: ID3D12PipelineState,
+    typical: ID3D12PipelineState,
+    raise: ID3D12PipelineState,
+    air: ID3D12PipelineState,
+    hold: ID3D12PipelineState,
+}
+
+/// The parts and entry points (ended by a zero) of [`Own`]'s passes.
+const OWN_PARTS: [(&str, &str); 5] = [
+    ("OWN_LIGHT\n#define TITLE", "tally\0"),
+    ("OWN_LIGHT\n#define TITLE", "typical\0"),
+    ("OWN_LIGHT\n#define RAISE", "raise\0"),
+    ("OWN_LIGHT\n#define AIR", "clear_air\0"),
+    ("OWN_LIGHT\n#define HOLD", "hold\0"),
+];
+
 struct Pass {
     root: ID3D12RootSignature,
+    own: Option<Own>,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
@@ -820,9 +983,18 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let air = pipeline("AIR", s!("clear_air"))?;
     let hold = pipeline("HOLD", s!("hold"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    // (Only when asked for: five more compilations at the first use.)
+    let own = if own_light_made() {
+        let [tally, typical, raise, air, hold] = OWN_PARTS
+            .map(|(part, entry)| pipeline(part, windows::core::PCSTR::from_raw(entry.as_ptr())));
+        Some(Own { tally: tally?, typical: typical?, raise: raise?, air: air?, hold: hold? })
+    } else {
+        None
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
+        own,
         keep,
         mean,
         place,
@@ -1037,6 +1209,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    // The title's own light decides (`VICTORY_AMBIENT_OWN_LIGHT`).
+    let own = pass.own.as_ref().filter(|_| own_light());
+    if own.is_some() && role == Role::Resolve {
+        static SAID_OWN: std::sync::Once = std::sync::Once::new();
+        SAID_OWN.call_once(|| {
+            tracing::info!(
+                "the stand-in for the indirect light is bounded and raised by the title's own typical light, the median of its resolve (VICTORY_AMBIENT_OWN_LIGHT)"
+            );
+        });
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1061,17 +1243,24 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => {
+                let air = own.map_or(&pass.air, |o| &o.air);
+                run(air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+            }
             Role::Reflect => {
                 let [w, h] = views.size;
-                run(&pass.hold, w.div_ceil(8), h.div_ceil(8), 1);
+                run(own.map_or(&pass.hold, |o| &o.hold), w.div_ceil(8), h.div_ceil(8), 1);
             }
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                    if let Some(own) = own {
+                        run(&own.tally, 20, 45, 1);
+                        run(&own.typical, 1, 1, 1);
+                    }
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(own.map_or(&pass.raise, |o| &o.raise), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1157,5 +1346,79 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    /// The passes of the title's own light compile too, and its tally and
+    /// median lie past the light probe's sums in the 256 bytes they have.
+    #[test]
+    fn the_own_light_passes_build() {
+        // (Tally 64..192, the median 192..200; the probe's sums 0..16.)
+        for define in ["#define TALLY 64\n", "#define BINS 32\n", "#define TITLE_AT 192\n"] {
+            assert!(SOURCE.contains(define), "{define}");
+        }
+        if std::env::var_os("VICTORY_AMBIENT_OWN_LIGHT").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert!(!own_light());
+        }
+        let Some(host) = host() else {
+            return;
+        };
+        let mut root: Option<ID3D12RootSignature> = None;
+        for (part, entry) in OWN_PARTS {
+            assert!(entry.ends_with('\0'));
+            let code = crate::host::compile(
+                &format!("#define {part}\n{SOURCE}"),
+                windows::core::PCSTR::from_raw(entry.as_ptr()),
+                s!("cs_5_1"),
+            )
+            .unwrap_or_else(|e| panic!("{part} {entry}: {e}"));
+            // SAFETY: the root signature inside the shader; plain creations.
+            unsafe {
+                if root.is_none() {
+                    root = Some(host.device.CreateRootSignature(0, &code).expect("root"));
+                }
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let _: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).expect(entry);
+            }
+        }
+    }
+
+    /// The median of the tally as the pass takes it: within the octave by
+    /// the share below the middle; the lowest octave black; fewer than 64
+    /// places nothing.
+    #[test]
+    fn the_typical_light_is_the_tally_s_median() {
+        fn typical(bins: &[u32; 32]) -> f32 {
+            let all: u32 = bins.iter().sum();
+            if all < 64 {
+                return 0.0;
+            }
+            let (middle, mut before) = (all as f32 * 0.5, 0.0f32);
+            for (j, &n) in bins.iter().enumerate() {
+                let n = n as f32;
+                if before + n >= middle {
+                    return if j == 0 { 0.0 } else { (j as f32 - 17.0 + ((middle - before) / n.max(1.0)).clamp(0.0, 1.0)).exp2() };
+                }
+                before += n;
+            }
+            0.0
+        }
+        // All in the octave of 1 to 2 (bin 17): the median halfway through.
+        let mut bins = [0u32; 32];
+        bins[17] = 100;
+        assert!((typical(&bins) - 2f32.powf(0.5)).abs() < 1e-5);
+        // Indoors: most of it black.
+        let mut dark = [0u32; 32];
+        dark[0] = 90;
+        dark[17] = 10;
+        assert_eq!(typical(&dark), 0.0);
+        let mut few = [0u32; 32];
+        few[17] = 63;
+        assert_eq!(typical(&few), 0.0);
+        // The shader holds the same rule.
+        assert!(SOURCE.contains("t = j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / max(n, 1.0)));"));
     }
 }

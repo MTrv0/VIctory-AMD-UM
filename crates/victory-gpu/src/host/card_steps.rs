@@ -7,6 +7,8 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+mod levels;
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
@@ -351,11 +353,22 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             _ => {}
         }
     }
+    if levels::indexed() {
+        return Ok(levels::dependency_levels(does, &order));
+    }
+    Ok(pairwise_levels(does, &order))
+}
+
+/// The levels of the steps `order` of `does` (copies and fills, in order),
+/// each against every earlier one: the plan's own way, and the reference
+/// the indexed one ([`levels`], `VICTORY_PLAN_INDEXED`) is tested
+/// against.
+fn pairwise_levels(does: &[Does], order: &[usize]) -> Vec<(usize, u32)> {
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
     let mut copies: Vec<usize> = Vec::new();
-    for &i in &order {
+    for &i in order {
         let Some((r, w)) = reads_writes(&does[i]) else {
             continue;
         };
@@ -379,7 +392,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
         out.push((i, level));
     }
-    Ok(out)
+    out
 }
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
@@ -724,6 +737,11 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
+        // What is left to the CPU reads what a copy at its place puts into
+        // title memory only when it lands ([`place::steps_wait`]).
+        if placed_steps_refuse(&does, &chosen, &steps, runs, written) {
+            return Err(LEFT_BEHIND_PLACED);
+        }
         spent.next("steps on the card: what holds their bytes");
         #[cfg(feature = "diagnostics")]
         super::prepsplit::card(super::prepsplit::C_HOLDERS);
@@ -911,6 +929,40 @@ impl Host {
     }
 }
 
+/// Why [`Host::card_steps`] refuses for [`place::steps_wait`].
+const LEFT_BEHIND_PLACED: &str = "a step left to the CPU reads what a copy at its place writes";
+
+/// Since the last frame-rate line: submissions some of whose steps are done
+/// on the card while a step left to the CPU reads what a copy at its place
+/// writes (counted whether or not [`place::steps_wait`] is on), and those
+/// steps.
+static LEFT_BEHIND: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the submission whose steps `chosen` (of `does`, which `steps`
+/// names) are to be done on the card must wait as any other, because a step
+/// left to the CPU reads what a copy at its place ahead of it writes
+/// ([`place::steps_wait`]). Counted in [`LEFT_BEHIND`] (diagnostics builds:
+/// always; others: with the switch on).
+fn placed_steps_refuse(
+    does: &[Does],
+    chosen: &[(usize, u32)],
+    steps: &[(usize, usize)],
+    runs: &[&HostList],
+    written: &[(usize, usize)],
+) -> bool {
+    let wait = place::steps_wait();
+    if !(wait || cfg!(feature = "diagnostics")) || !does.iter().any(|d| matches!(d, Does::Placed { .. })) {
+        return false;
+    }
+    let here: std::collections::HashSet<(usize, usize)> = chosen.iter().map(|&(i, _)| steps[i]).collect();
+    let readers = place::readers_but(runs, written, |list, i| here.contains(&(std::ptr::from_ref(list) as usize, i)));
+    if readers > 0 {
+        LEFT_BEHIND[0].fetch_add(1, Ordering::Relaxed);
+        LEFT_BEHIND[1].fetch_add(readers as u64, Ordering::Relaxed);
+    }
+    wait && readers > 0
+}
+
 /// Diagnostics: the copies and fills done on the card since the last
 /// frame-rate line, by bytes, host copy read and host copy written (start
 /// and length; zeros for a fill): how many, and the last title addresses.
@@ -947,6 +999,13 @@ pub(super) fn log(frames: f64) {
         d[1],
         d[2] / 1024.0,
         d[3],
+    );
+    let [left, readers] = [0, 1].map(|i| LEFT_BEHIND[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "steps on the card beside a copy at its place, per frame: {left:.2} submissions with steps done on the card where a step \
+         left to the CPU reads what such a copy writes ({readers:.2} such steps), {} (VICTORY_PLACED_STEPS is {})",
+        if place::steps_wait() { "refused and waited" } else { "not waited for" },
+        if place::steps_wait() { "on" } else { "off" },
     );
     #[cfg(feature = "diagnostics")]
     {

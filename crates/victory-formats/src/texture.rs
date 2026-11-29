@@ -36,6 +36,29 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Swizzle(pub u32);
 
+/// The swizzle of a console texture layout value other than 0 (the
+/// library's pick, left to the caller): 1 row major, `0x100 | mode`. With
+/// `more` (`VICTORY_LAYOUT_MORE`), also `0x100 | mode` with a bank rotation
+/// in bits 12 to 15 (render targets only: it moves where slices start when
+/// bound for rendering, not how they are read, so it is left out), and 2,
+/// the 64 KiB undefined layout a reserved (tiled) resource is marked with,
+/// whose default mode is 64 KiB display. Without it those are refused, as
+/// before (no use by the title seen).
+pub fn layout_swizzle(layout: u32, more: bool) -> Option<Swizzle> {
+    match layout {
+        1 => Some(Swizzle::LINEAR),
+        2 if more => Some(Swizzle::SW_64KB_D),
+        l if l & !0xff == 0x100 => Some(Swizzle(l & 0xff)),
+        l if more && l & !0xf0ff == 0x100 => Some(Swizzle(l & 0xff)),
+        _ => None,
+    }
+}
+
+/// Whether `layout` is one only [`layout_swizzle`]'s `more` accepts.
+pub fn layout_needs_more(layout: u32) -> bool {
+    layout != 0 && layout_swizzle(layout, false).is_none() && layout_swizzle(layout, true).is_some()
+}
+
 impl Swizzle {
     pub const LINEAR: Swizzle = Swizzle(0);
     pub const SW_256B_S: Swizzle = Swizzle(1);
@@ -1293,6 +1316,24 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Layout values: as before without `more`; with it a bank rotation in
+    /// bits 12 to 15 is left out and 2 is 64 KiB display.
+    #[test]
+    fn modes_in_layout_values() {
+        for (layout, before) in [(1, Some(0)), (0x100, Some(0)), (0x11b, Some(0x1b)), (0x1ff, Some(0xff)), (2, None), (0x311b, None)] {
+            assert_eq!(layout_swizzle(layout, false).map(|s| s.0), before, "{layout:#x}");
+        }
+        assert_eq!(layout_swizzle(0x311b, true), Some(Swizzle(0x1b)));
+        assert_eq!(layout_swizzle(0xf118, true), Some(Swizzle(0x18)));
+        assert_eq!(layout_swizzle(2, true), Some(Swizzle::SW_64KB_D));
+        assert_eq!(layout_swizzle(0x105, true), Some(Swizzle(5)));
+        for not in [0, 3, 0x1b, 0x200, 0x1_011b, 0x31b] {
+            assert_eq!(layout_swizzle(not, true), None, "{not:#x}");
+        }
+        assert!(layout_needs_more(0x311b) && layout_needs_more(2));
+        assert!(!layout_needs_more(0x105) && !layout_needs_more(0) && !layout_needs_more(0x31b));
+    }
 
     /// Every XOR mode, on both consoles: elements tiled by `tile` sit where
     /// `offset` says, and `detile` gives the rows back, for arrays, thick

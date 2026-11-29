@@ -291,6 +291,126 @@ $runs = @(
        About = 'With -RayTracing: the ceiling on the title''s traced light is lifted (0.7,8 for 0.7,1.5); the floor that covers black holes stays.'
        Do = 'A cutscene or an interior you know to be darker with ray tracing than without, and the same walk as "rtstamps".'
        Look = 'Cutscenes and rooms: as bright as without ray tracing now? Anything blown out or with white specks.' }
+    # ONE RUN for the vehicles' missing panels and black paint (-Run repanels). On 2026-11-28 a
+    # run with the reach at 1 MiB had them right ("textures/panels looked good"); the default
+    # since is a cheaper 256 KiB. This is 1 MiB again, in the cheaper form, with two other
+    # suspects flipping so that the log names the one at fault if it is not the reach.
+    @{ Name = 'repanels'; Minutes = 8; Extra = $true
+       More = @{ VICTORY_ROOT_REACH_KB = '1024'; VICTORY_LEADS = '1' }
+       About = 'ONE RUN for the vehicles: a view that ends within 1 MiB of its 4 MiB line gets a window over the line (256 KiB today), so that what a vehicle''s programs read past the line is the title''s bytes and not zeros. Nothing new built; no picture cost; watch "left to commit". (The first form of this run also flipped VICTORY_KEEP_SHOWN, which the A/B helper turns fully OFF in half its phases: black flicker everywhere. Taken out.)'
+       Do = 'Go where trucks and vans drive or are parked (the places you saw panels missing) and stay among them for the whole run; walk round a few, near and far.'
+       Look = 'Are panels (doors, hoods, bodies) and paint right on EVERY truck and van now? If one is wrong, say which kind of vehicle and what is missing.' }
+    # ONE RUN for memory (-Run remem): three settings that were in the tree and never run, each
+    # read on a memory line of its own (the windows, the staging of textures, "the rest"), so one
+    # run says what each gave. No code is new in it. Compare with reall-warm.log.
+    # RUN ON 2026-11-29: the windows COST memory (three times as many, 0.5-0.8 GB more), the
+    # other two showed nothing. Kept only as a record: do not run it again.
+    @{ Name = 'remem'; Minutes = 12; Extra = $true
+       More = @{ VICTORY_WINDOW_TAILS = '1'; VICTORY_WINDOW_KB = '1024'
+                 VICTORY_STAGING_BLOCK_MB = '8'; VICTORY_STAGING_PLACE = 'fullest'
+                 VICTORY_D3D12_DRED = 'faults' }
+       About = 'ONE RUN for memory, nothing new built: windows of title memory on a 1 MiB grid without their unasked tails (they hold 4.1 GB for 2.9 GB ever copied), staging blocks of 8 MiB filled fullest first (704 MB held for 61 MB in use), and the card''s fault records without breadcrumbs (after a device loss the log names less). The picture must be the same.'
+       Do = 'Stand a minute where you load, then walk 5 minutes and drive 5 through traffic, turning round now and then.'
+       Look = 'Anything stale, frozen or wrong on moving things (people, cars, plants): the windows are the risk. Black or late textures while driving: the staging blocks. Is it slower?' }
+    # What was ported on the evening of 2026-11-29 (-Run re). "rebase" first: its first start is
+    # cold (translator version 8) and its new lines say which of the others are worth their run.
+    # THE ONE RUN for all of it (-Run reall; not part of -Run re): what cannot be flipped is on for
+    # the run, four switches flip in turns (16 combinations of 20 s, three times over), and the
+    # counting lines of "rebase" are all in it. If it does not start or dies, run "rebase" instead.
+    @{ Name = 'reall'; Minutes = 17; Extra = $true
+       More = @{ VICTORY_AB = '20,VICTORY_PLANE_NOW,VICTORY_SWEEP_FIRST,VICTORY_LIST_HOLDS,VICTORY_FOUND_SCOPED'
+                 VICTORY_SEND_STAGE = '1'; VICTORY_TITLE_SUBMIT_MERGE = '1'; VICTORY_PRESENT_ALONE = '1'
+                 VICTORY_PLACED_STEPS = '1'; VICTORY_CUT_TABLES = '1'; VICTORY_PLAN_INDEXED = '1'; VICTORY_SNAP_SWEEP = '1'
+                 VICTORY_ASK_NEAR = '1'; VICTORY_RECENT_FIND = '1'; VICTORY_THIN_URGENT = '1'; VICTORY_WINDOW_OUTSIDE = '1'
+                 VICTORY_TEXTURE_LOOK_MS = '1000'; VICTORY_TITLE_STREAM_PROBE = '1' }
+       About = 'ONE RUN for everything ported on the evening of 2026-11-29 that costs neither picture nor memory. THE FIRST START IS COLD (translator version 8): stand still until the picture is whole. On for the whole run: the send stage, the title''s submission merge, the present alone, the two faults'' fixes, the faster planners, the translators'' smaller pieces, the look interval, the streaming probe. Flipping every 20 s: the depth plane drawn before its use, the heap pass''s order, lists holding their tables, lookups by stretch.'
+       Do = 'When the picture is whole: STAND STILL in a busy place (traffic, people, plants and shadows in view), camera still, for 6 minutes. Then walk for 5 minutes among people and plants, then drive for 5 through traffic.'
+       Look = 'While standing: does the flicker of plants and shadows come and go every 20 or 40 s? Anything flashing, black, stale or frozen; faces; vehicles; the sound. A hang or a crash, and what was on screen.' }
+    @{ Name = 'rebase'; Minutes = 10; Extra = $true; Re = $true
+       More = @{}
+       About = 'Nothing set: the new build as everyone gets it (the AVX2 unpacker, translator version 8, last words), with the new counting lines: what the 1,024 texture cap shortens, who made the write-back buffers, the translators'' costs, the write watch''s asking split, how often the heap pass went to the wrong list, steps beside a copy at its place. THE FIRST START IS COLD: stand still until the picture is whole before walking.'
+       Do = 'Stand a minute where you load, then the usual walk and a drive through traffic; look at people''s faces, vehicles, plants and shadows as you go.'
+       Look = 'Anything that looks other than the last build did (textures, faces, lighting); a crash.' }
+    @{ Name = 'replane'; Minutes = 5; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '20,VICTORY_PLANE_NOW' }
+       About = 'A depth plane read later in the same list is drawn from its twin before that use, on and off in turns of 20 s. Today that use sees the plane a frame old (about once a frame): a lead for the flicker of plants and shadows.'
+       Do = 'Stand where plants, shadow edges and moving traffic are in view and they flicker; move the camera slowly from side to side the whole run.'
+       Look = 'Every 20 s: does the flicker of plants, shadows or lit edges stop and come back? Anything black or missing in the on turns.' }
+    @{ Name = 'resweep'; Minutes = 5; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '20,VICTORY_SWEEP_FIRST' }
+       About = 'The heap pass''s refreshes go to the first list submitted in a frame, not the first translated, on and off in turns of 20 s. Worth it only if "rebase" counted lists that began the pass and were not their frame''s first. The submitting thread may wait for the pass: watch the frame time.'
+       Do = 'Walk and drive where trees, props or people vanish for a frame.'
+       Look = 'Every 20 s: do things still vanish for single frames? Is it slower in the on turns?' }
+    @{ Name = 'recut'; Minutes = 5; Extra = $true; Re = $true
+       More = @{ VICTORY_CUT_TABLES = '1'; VICTORY_AB = '20,VICTORY_PLACED_STEPS' }
+       About = 'Two faults found in our tree: tables made ahead of a cut at a wait are made again behind it (on for the run), and steps on the card wait for a copy at its place (on and off in turns of 20 s; a test on this card was wrong 8 times of 8 without it). Worth it only if "rebase" counted either.'
+       Do = 'The usual walk and a drive.'
+       Look = 'One-frame flashes of wrong colour or geometry: fewer? Is it slower in the on turns?' }
+    @{ Name = 'resend'; Minutes = 6; Extra = $true; Re = $true
+       More = @{ VICTORY_SEND_STAGE = '1' }
+       About = 'The end of each submission (the wait for the heaps'' records, the sends, the signal, the landing) on a thread of its own. Cannot be flipped in a run: compare with "rebase" standing in the same place.'
+       Do = 'Stand a minute where you load in "rebase", camera still, then the same walk.'
+       Look = 'Anything flashing, stale, out of order or frozen; a hang; a crash.' }
+    @{ Name = 'resubmit'; Minutes = 8; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '20,VICTORY_PRESENT_ALONE,VICTORY_ASK_NEAR' }
+       About = 'The present''s copy without a round of the heaps'' records, and the write watch''s askings joined across 512 KiB in place of 8 MiB, on and off in turns of 20 s (four combinations).'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place with the camera still for the whole run.'
+       Look = 'Anything flashing, stale or frozen as the turns change every 20 s.' }
+    @{ Name = 'replan'; Minutes = 8; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '20,VICTORY_PLAN_INDEXED,VICTORY_SNAP_SWEEP' }
+       About = 'The two planners of the submitting thread in their faster forms (the same answers by test), on and off in turns of 20 s (four combinations).'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place with the camera still for the whole run.'
+       Look = 'Nothing should change in the picture: say if anything does.' }
+    @{ Name = 'remerge'; Minutes = 6; Extra = $true; Re = $true
+       More = @{ VICTORY_TITLE_SUBMIT_MERGE = '1' }
+       About = 'A load-time patch of the title: its cache-flush list goes in the call of the lists around it. The bytes are checked first; the log says "patched" or "not patched". Cannot be flipped in a run: compare with "rebase".'
+       Do = 'Stand a minute where you load in "rebase", camera still, then the same walk.'
+       Look = 'Does it start and load? Anything flashing or missing; a crash.' }
+    @{ Name = 'relocks'; Minutes = 8; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '20,VICTORY_LIST_HOLDS,VICTORY_FOUND_SCOPED'; VICTORY_RECENT_FIND = '1' }
+       About = 'The translating threads: a list holds what its fresh tables show (one reference each), and lookups remembered by the stretch of memory they were found in, on and off in turns of 20 s (four combinations). Read the translators'' costs line.'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place with the camera still for the whole run.'
+       Look = 'Anything flashing, black or stale as the turns change; a crash ("device removed") is the first switch''s.' }
+    @{ Name = 'relocks2'; Minutes = 8; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '20,VICTORY_LIST_VIEWS_OWNED,VICTORY_WINDOW_OUTSIDE'; VICTORY_THIN_URGENT = '1' }
+       About = 'The translating threads: a recording keeps its made views while threads turn to others (up to 20 MiB), new windows made outside the lock, on and off in turns of 20 s; submitted lists translated first, on for the run.'
+       Do = 'Half the run standing in a busy place, half driving (streaming makes new windows).'
+       Look = 'Anything flashing, black or stale as the turns change.' }
+    @{ Name = 'rekeep'; Minutes = 6; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '30,VICTORY_KEEP_MOVED' }
+       About = 'A slot written with another texture of the same description keeps its old copy only when the bytes say it is the same texture, on and off in turns of 30 s. A lead for the odd textures on faces. A refused slot is black until its own texture comes ("regray" makes that gray).'
+       Do = 'Stand near people (faces, arms, clothes) for half the run, then walk among them.'
+       Look = 'Every 30 s: wrong textures on faces and skin, fewer in the on turns? More black pop-in in the on turns?' }
+    @{ Name = 'regray'; Minutes = 5; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '30,VICTORY_WAIT_STANDIN'; VICTORY_KEEP_MOVED = '1' }
+       About = 'CHANGES THE PICTURE: a slot whose texture waits shows gray in place of black, on and off in turns of 30 s. The wait is the same.'
+       Do = 'Drive fast through the city so that textures stream in.'
+       Look = 'Which do you prefer while textures stream in: black (off turns) or gray (on turns)?' }
+    @{ Name = 'reagain'; Minutes = 6; Extra = $true; Re = $true
+       More = @{ VICTORY_WAITING_AGAIN = '1' }
+       About = 'A texture with no copy on the card whose view is written into a slot again in a later frame is made then. COSTS CARD MEMORY, WHICH IS COMMIT HERE: watch "left to commit"; end the run if it falls under 200 MB.'
+       Do = 'The usual walk and a drive.'
+       Look = 'Objects popping in and out: fewer than in "rebase"?' }
+    @{ Name = 'reown'; Minutes = 5; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '20,VICTORY_AMBIENT_OWN_LIGHT' }
+       About = 'CHANGES THE PICTURE (no ray tracing): the stand-in for bounced light bounds the title''s light by the title''s own typical light, so a dark screen no longer darkens cars and road, on and off in turns of 20 s.'
+       Do = 'Find a vehicle that is black where it should be painted and stand at it; look down at the road beside it; then a shaded street.'
+       Look = 'Every 20 s: does the vehicle''s paint or the road get its brightness back? Is anything too bright?' }
+    @{ Name = 'reearly'; Minutes = 5; Extra = $true; Re = $true
+       More = @{ VICTORY_EARLY_DEPTH = '1' }
+       About = 'Pixel programs whose console code tests depth before them get the host''s early test (630 programs ask and get the late one today). A COLD START: the shaders are translated again for this switch.'
+       Do = 'Stand still until the picture is whole. Then look through windows and glass at people and things in front of and behind them; plants; water.'
+       Look = 'Windows or glass drawn over what stands before them: gone? Anything missing or see-through that was not.' }
+    @{ Name = 'relook'; Minutes = 5; Extra = $true; Re = $true
+       More = @{ VICTORY_TEXTURE_LOOK_MS = '1000' }
+       About = 'Texture slots waiting for their memory are looked at at least once a second (today up to 256 passes apart).'
+       Do = 'Drive fast through the city so that textures stream in.'
+       Look = 'Black or blurred textures while streaming: gone sooner than in "rebase"?' }
+    @{ Name = 'rebarriers'; Minutes = 5; Extra = $true; Re = $true
+       More = @{ VICTORY_AB = '20,VICTORY_JOIN_BARRIERS' }
+       About = 'The title''s barriers joined (the card''s time), on and off in turns of 20 s. The switch was in the tree and never run.'
+       Do = 'Wait until the picture is whole, then STAND STILL in a busy place with the camera still for the whole run.'
+       Look = 'Anything flashing or black as the turns change every 20 s.' }
 )
 
 if ($List) {
@@ -316,6 +436,7 @@ $wanted = if ($Run -contains 'all') { $runs | Where-Object { -not $_.Extra } | F
     elseif ($Run -contains 'corpus') { $runs | Where-Object { $_.Corpus } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'fixes') { $runs | Where-Object { $_.Fixes } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'gray') { $runs | Where-Object { $_.Gray } | ForEach-Object { $_.Name } }
+    elseif ($Run -contains 're') { $runs | Where-Object { $_.Re } | ForEach-Object { $_.Name } }
     elseif ($Run -contains 'mj') { $runs | Where-Object { $_.Mj } | ForEach-Object { $_.Name } }
     else { $Run }
 $unknown = $wanted | Where-Object { $_ -notin $names }

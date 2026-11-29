@@ -52,6 +52,8 @@ struct Notice {
     references: AtomicU32,
     kind: usize,
     bytes: u64,
+    /// Where the buffer was asked for ([`made_by`]).
+    caller: Option<Caller>,
 }
 
 struct Methods([*const (); 3]);
@@ -88,6 +90,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Notice>());
             LIVE[gone.kind][0].fetch_sub(1, Ordering::Relaxed);
             LIVE[gone.kind][1].fetch_sub(gone.bytes, Ordering::Relaxed);
+            if let Some(caller) = gone.caller {
+                by_caller(caller, gone.bytes, false);
+            }
         }
         left
     }
@@ -95,17 +100,48 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 
 /// Counts `buffer` of `bytes` as `kind` while it lives.
 pub(crate) fn made(buffer: &ID3D12Resource, kind: Kind, bytes: u64) {
-    counted(buffer, kind as usize, bytes);
+    counted(buffer, kind as usize, bytes, None);
 }
 
-fn counted(buffer: &ID3D12Resource, k: usize, bytes: u64) {
+/// The line of code that asked for a buffer: its file and line.
+type Caller = (&'static str, u32);
+
+/// Write-back buffers alive by the line that asked for them, and their bytes
+/// ([`made_by`]).
+static BY_CALLER: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Caller, [u64; 2]>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn by_caller(caller: Caller, bytes: u64, up: bool) {
+    let mut all = BY_CALLER.lock().unwrap_or_else(|e| e.into_inner());
+    let n = all.entry(caller).or_default();
+    if up {
+        n[0] += 1;
+        n[1] += bytes;
+    } else {
+        n[0] = n[0].saturating_sub(1);
+        n[1] = n[1].saturating_sub(bytes);
+    }
+}
+
+/// As [`made`], and counted by `caller`, the line of code that asked for it
+/// (`crate::host::Host::shared_buffer`'s caller): who holds the
+/// gigabytes of write-back buffers.
+pub(crate) fn made_by(buffer: &ID3D12Resource, kind: Kind, bytes: u64, caller: &'static std::panic::Location<'static>) {
+    counted(buffer, kind as usize, bytes, Some((caller.file(), caller.line())));
+}
+
+fn counted(buffer: &ID3D12Resource, k: usize, bytes: u64, caller: Option<Caller>) {
     const KEY: GUID = GUID::from_u128(0x7b1e_43a0_5d2c_4e8f_9a61_0c3d_52e8_f417);
     let Ok(object) = buffer.cast::<ID3D12Object>() else { return };
     // Rounded as the device places a buffer (64 KiB).
     let bytes = bytes.max(1).next_multiple_of(64 << 10);
-    let notice = Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), kind: k, bytes }));
+    let notice =
+        Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), kind: k, bytes, caller }));
     LIVE[k][0].fetch_add(1, Ordering::Relaxed);
     LIVE[k][1].fetch_add(bytes, Ordering::Relaxed);
+    if let Some(caller) = caller {
+        by_caller(caller, bytes, true);
+    }
     // SAFETY: a COM object of ours with one reference, which this drops; the
     // object takes its own and releases it when it goes.
     unsafe {
@@ -121,6 +157,37 @@ fn counted(buffer: &ID3D12Resource, k: usize, bytes: u64) {
 /// in use (all of it private commit), and what neither names.
 pub(crate) fn line(private: u64, card_in_use: u64) {
     tracing::info!("{}", line_text(&live(), private, card_in_use));
+    let by: Vec<(Caller, [u64; 2])> =
+        BY_CALLER.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(c, n)| (*c, *n)).collect();
+    tracing::info!("{}", callers_text(by));
+}
+
+/// The write-back buffers alive by who asked for them: the eight that hold
+/// the most bytes, and the rest.
+fn callers_text(mut by: Vec<(Caller, [u64; 2])>) -> String {
+    const MB: u64 = 1 << 20;
+    by.retain(|(_, n)| n[0] > 0);
+    by.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(a.0.cmp(&b.0)));
+    let all = by.iter().fold([0u64; 2], |s, (_, n)| [s[0] + n[0], s[1] + n[1]]);
+    let top: Vec<String> = by
+        .iter()
+        .take(8)
+        .map(|((file, line), n)| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!("{file}:{line} {} MB in {}", n[1] / MB, n[0])
+        })
+        .collect();
+    let rest = by.iter().skip(8).fold([0u64; 2], |s, (_, n)| [s[0] + n[0], s[1] + n[1]]);
+    format!(
+        "memory by owner, the write-back buffers alive by the line that asked for them (shared_buffer's callers): {} MB in {} from {} \
+         lines; the most: {}; the rest {} MB in {}",
+        all[1] / MB,
+        all[0],
+        by.len(),
+        if top.is_empty() { "none".to_owned() } else { top.join(", ") },
+        rest[1] / MB,
+        rest[0]
+    )
 }
 
 fn line_text(live: &[[u64; 2]; KINDS], private: u64, card_in_use: u64) -> String {
@@ -163,13 +230,28 @@ mod tests {
         };
         let (buffer, _) = host.upload_buffer(1 << 16).unwrap();
         let count = || [LIVE[TESTS][0].load(Ordering::Relaxed), LIVE[TESTS][1].load(Ordering::Relaxed)];
-        counted(&buffer, TESTS, (3 << 20) + 5);
+        counted(&buffer, TESTS, (3 << 20) + 5, None);
         assert_eq!(count(), [1, 3 << 20 | 64 << 10], "rounded to 64 KiB");
         let again = buffer.clone();
         drop(buffer);
         assert_eq!(count()[0], 1, "alive while a reference is");
         drop(again);
         assert_eq!(count(), [0, 0]);
+    }
+
+    /// The callers' line names the eight that hold the most, by file name and
+    /// line, and sums the rest; callers with nothing alive are left out.
+    #[test]
+    fn the_callers_line_names_the_largest_holders() {
+        const MB: u64 = 1 << 20;
+        let mut by: Vec<(Caller, [u64; 2])> =
+            (1..=10).map(|i| (("crates\\victory-gpu\\src\\shadow.rs", i), [i as u64, i as u64 * MB])).collect();
+        by.push((("src/indirect.rs", 7), [0, 0]));
+        let text = callers_text(by);
+        assert!(text.contains(": 55 MB in 55 from 10 lines; the most: shadow.rs:10 10 MB in 10, shadow.rs:9 9 MB in 9,"), "{text}");
+        assert!(text.contains("shadow.rs:3 3 MB in 3; the rest 3 MB in 3"), "{text}");
+        assert!(!text.contains("indirect"), "{text}");
+        assert!(callers_text(Vec::new()).contains("the most: none"));
     }
 
     #[test]

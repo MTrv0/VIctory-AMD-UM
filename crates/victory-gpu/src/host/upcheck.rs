@@ -1189,6 +1189,57 @@ mod tests {
         }
     }
 
+    /// `VICTORY_PLACED_STEPS`: a submission some of whose fills are done on
+    /// the card (a flight writes what they read), with a copy at its place
+    /// whose source a flight writes and whose destination none does, and
+    /// behind that a fill on the CPU of more than the copy put. With the
+    /// switch the fill has the copy's bytes; without it (as before) it has
+    /// what stood there before the copy, every time.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2 VICTORY_PLACED_ORDER=1 and a process of its own"]
+    fn a_fill_behind_a_copy_beside_fills_on_the_card() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9730, true, LEN);
+        let slow = Slow::new(host);
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        // What the flight writes: the copy's source, and what the other fill
+        // reads.
+        const S: usize = 0x4000;
+        const D: usize = 0x10000;
+        let (mut wrong, mut lists) = (0, Vec::new());
+        for round in 0..8u8 {
+            let ahead = host.new_list().unwrap();
+            slow.record(&ahead, 40);
+            shadow.gpu_writes(&ahead, (start + S) as u64, 512);
+            write(host, &ahead, &shadow, S, &[round + 1; 512]);
+            ahead.close();
+            host.execute_own(&ahead);
+            let list = host.new_list().unwrap();
+            let (other, other_data) = list.upload(host, 256).unwrap();
+            list.defer_fill_buffer(&other, other_data, (start + S + 256) as *const u8, 256);
+            assert!(list.place_copy(start + D, start + S, 256));
+            let (_buffer, data) = list.upload(host, 512).unwrap();
+            list.defer_fill(data, (start + D - 64) as *const u8, 320);
+            list.close();
+            host.execute_own(&list);
+            settle_now(WHY_SYNC);
+            assert!(title[D..D + 256].iter().all(|&b| b == round + 1), "round {round}: in title memory");
+            // SAFETY: the list's upload memory, filled.
+            let got = unsafe { std::slice::from_raw_parts(data.add(64), 256) };
+            wrong += usize::from(!got.iter().all(|&b| b == round + 1));
+            lists.extend([ahead, list]);
+        }
+        let on = std::env::var_os("VICTORY_PLACED_STEPS").is_some_and(|v| v == "1");
+        eprintln!("the fill on the CPU had what stood there before the copy {wrong} times of 8");
+        assert_eq!(wrong, if on { 0 } else { 8 });
+    }
+
     /// Declared writes beside the title's own, in the same 64 KiB pieces and
     /// dword by dword, flights landing while later ones are in the air: in
     /// the end title memory and the card hold what each wrote last. (A byte

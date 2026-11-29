@@ -725,6 +725,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     if !on() {
         return None;
     }
+    let _taken = crate::list::thin::timed(crate::list::thin::Cost::Staging);
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let (piece, memory, again) = lock(&*STAGING).take(bytes, 512, now(), || {

@@ -37,6 +37,9 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
+mod cost;
+pub(crate) use cost::{Cost, locked, read_locked, timed, write_locked};
+
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 
@@ -144,6 +147,7 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
+            recording.queued_us.store(crate::host::now_us().max(1), Relaxed);
             held(&READY).push_back(recording.clone());
             WORK.notify_one();
         }
@@ -163,6 +167,47 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings the title submitted that wait to be translated, in the order
+/// it submitted them: taken before any in [`READY`] (with [`urgent`]). The
+/// submitting thread stands at the first of them; a list still being
+/// recorded can wait. (Taken only under [`READY`]'s lock.)
+static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings moved ahead since the last line ([`hurry`]).
+static HURRIED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a submitted list waiting for a thread goes before those still
+/// being recorded (`VICTORY_THIN_URGENT=1`; off unless set; `VICTORY_AB` can
+/// flip it while the title runs). Off: in the order their words came.
+fn urgent() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_THIN_URGENT") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_URGENT").is_some_and(|v| v != "0"))
+}
+
+/// The title submitted `recording`: if it waits among [`READY`], it is
+/// translated before them (with [`urgent`]).
+fn hurry(recording: &Arc<Recording>) {
+    if !urgent() {
+        return;
+    }
+    let mut ready = held(&READY);
+    if move_ahead(&mut ready, &mut held(&URGENT), recording) {
+        HURRIED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Moves `recording` from `ready` to the end of `urgent` if it is there.
+fn move_ahead(ready: &mut VecDeque<Arc<Recording>>, urgent: &mut VecDeque<Arc<Recording>>, recording: &Arc<Recording>) -> bool {
+    let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording)) else {
+        return false;
+    };
+    let Some(r) = ready.remove(at) else { return false };
+    urgent.push_back(r);
+    true
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -236,7 +281,49 @@ pub(crate) struct Recording {
     /// microseconds its words took to translate so far ([`LATE`]).
     submitted_us: AtomicU64,
     busy_us: AtomicU64,
+    /// When it last went among the recordings waiting for a thread (0:
+    /// never), for [`QUEUED`].
+    queued_us: AtomicU64,
+    /// For [`LONGEST`]: calls translated, when its first words began to be
+    /// translated (0: not yet), draws and dispatches translated, and the
+    /// microseconds its threads waited for locks meanwhile
+    /// ([`cost::waited`]).
+    calls: AtomicU64,
+    began_us: AtomicU64,
+    work: AtomicU64,
+    waited_us: AtomicU64,
 }
+
+/// Since the last line, of the recordings translated to their end: the one
+/// that took longest to translate, and how many took over [`LONG_LIST_US`].
+/// A recording is translated by one thread at a time, in order: such a list
+/// is what the submitting thread waits for while the other threads have
+/// nothing to do, and what it is made of says what would shorten it.
+static LONGEST: Mutex<Longest> = Mutex::new(Longest { busy: 0, calls: 0, span: 0, work: 0, waited: 0, kind: 0 });
+static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
+const LONG_LIST_US: u64 = 8_000;
+
+/// What [`LONGEST`] keeps of a recording: microseconds translating, calls,
+/// microseconds from its first words translated to its end, draws and
+/// dispatches, microseconds waited for locks, and the kind of list (0
+/// direct, 2 compute, 3 copy).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+struct Longest {
+    busy: u64,
+    calls: u64,
+    span: u64,
+    work: u64,
+    waited: u64,
+    kind: u32,
+}
+
+/// Since the last line: submitted recordings that waited for a thread
+/// (among [`READY`] after their submission), the microseconds they waited
+/// in all, the most of one. Waits here are what more threads, or taking
+/// submitted lists first, would take away; the rest of the lateness is
+/// translation itself.
+static QUEUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[derive(Default)]
 struct Inner {
@@ -263,6 +350,45 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             submitted_us: AtomicU64::new(0),
             busy_us: AtomicU64::new(0),
+            queued_us: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            began_us: AtomicU64::new(0),
+            work: AtomicU64::new(0),
+            waited_us: AtomicU64::new(0),
+        }
+    }
+
+    /// A thread took it to translate: how long it stood waiting for one
+    /// after it was submitted ([`QUEUED`]).
+    fn picked(&self) {
+        let submitted = self.submitted_us.load(Relaxed);
+        if submitted == 0 {
+            return;
+        }
+        let since = submitted.max(self.queued_us.load(Relaxed));
+        let waited = crate::host::now_us().saturating_sub(since);
+        QUEUED[0].fetch_add(1, Relaxed);
+        QUEUED[1].fetch_add(waited, Relaxed);
+        QUEUED[2].fetch_max(waited, Relaxed);
+    }
+
+    /// Translated to its end, after `busy` microseconds: noted for
+    /// [`LONGEST`].
+    fn finished(&self, busy: u64) {
+        if busy > LONG_LIST_US {
+            LONG_LISTS.fetch_add(1, Relaxed);
+        }
+        let span = crate::host::now_us().saturating_sub(self.began_us.load(Relaxed));
+        let mut longest = held(&LONGEST);
+        if busy > longest.busy {
+            *longest = Longest {
+                busy,
+                calls: self.calls.load(Relaxed),
+                span,
+                work: self.work.load(Relaxed),
+                waited: self.waited_us.load(Relaxed),
+                kind: self.kind,
+            };
         }
     }
 
@@ -301,12 +427,19 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            if self.began_us.load(Relaxed) == 0 {
+                self.began_us.store(crate::host::now_us().max(1), Relaxed);
+            }
+            let waited = cost::waited();
             let timed = crate::critical::call_timer();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
             drop(timed);
             let took = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(took, Relaxed);
+            self.calls.fetch_add(calls, Relaxed);
+            self.work.fetch_add(work, Relaxed);
+            self.waited_us.fetch_add(cost::waited().saturating_sub(waited), Relaxed);
             let busy = self.busy_us.fetch_add(took, Relaxed) + took;
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
@@ -319,6 +452,7 @@ impl Recording {
                 drop(inner);
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
+                self.finished(busy);
                 crate::queue::line_moved();
             }
         }
@@ -368,6 +502,10 @@ fn back_list(kind: u32) -> This {
 fn next(extra: bool) -> Option<Arc<Recording>> {
     let mut ready = held(&READY);
     loop {
+        // Submitted ones first ([`URGENT`], under the same lock).
+        if let Some(r) = held(&URGENT).pop_front() {
+            return Some(r);
+        }
         if let Some(r) = ready.pop_front() {
             return Some(r);
         }
@@ -414,12 +552,14 @@ fn start() {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            cost::translate_here(true);
             loop {
                 let Some(recording) = next(extra) else {
                     // Off: asleep, looking at the switch now and then.
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     continue;
                 };
+                recording.picked();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
@@ -451,6 +591,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             }
             front.close();
             front.submitted = true;
+            if let Some(r) = &front.recording
+                && !r.done()
+            {
+                hurry(r);
+            }
             front.recording.clone()
         })
         .collect()
@@ -481,6 +626,53 @@ pub(crate) fn line(frames: f64) {
         longest as f64 / 1e3,
         if more() { "on" } else { "off" }
     );
+    #[cfg(feature = "diagnostics")]
+    costs_line(frames);
+}
+
+/// The translators' costs, per frame: what the longest list was made of,
+/// how long submitted lists stood waiting for a thread, and what the
+/// threads waited for and made besides translating ([`cost`]).
+#[cfg(feature = "diagnostics")]
+fn costs_line(frames: f64) {
+    let queued = [0, 1, 2].map(|i| QUEUED[i].swap(0, Relaxed));
+    let longest = std::mem::take(&mut *held(&LONGEST));
+    let owned = crate::descriptor::host::OWNED_COUNTS.each_ref().map(|c| c.load(Relaxed));
+    tracing::info!(
+        "translators' costs (VICTORY_THIN): the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, \
+         {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end), {:.2} lists over {} ms a frame; \
+         submitted lists waiting for a thread {:.1} a frame, {:.1} ms in all, the longest {:.1} ms; moved ahead (VICTORY_THIN_URGENT) {:.1}; \
+         lists hold what their tables show (VICTORY_LIST_HOLDS) {}; since the start, a recording's views taken up again {} of {} \
+         (VICTORY_LIST_VIEWS_OWNED {}); on these threads (all of them, per frame): {}",
+        longest.busy as f64 / 1000.0,
+        longest.calls,
+        longest.work,
+        longest.waited as f64 / 1000.0,
+        kind_name(longest.kind),
+        longest.span as f64 / 1000.0,
+        LONG_LISTS.swap(0, Relaxed) as f64 / frames,
+        LONG_LIST_US / 1000,
+        queued[0] as f64 / frames,
+        queued[1] as f64 / 1000.0 / frames,
+        queued[2] as f64 / 1000.0,
+        HURRIED.swap(0, Relaxed) as f64 / frames,
+        if crate::descriptor::host::list_holds() { "on" } else { "off" },
+        owned[0],
+        owned[0] + owned[1],
+        if crate::descriptor::host::list_views_owned() { "on" } else { "off" },
+        cost::line(frames)
+    );
+}
+
+/// The kind of a list, as the costs' line names it.
+#[cfg(feature = "diagnostics")]
+fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "direct",
+        2 => "compute",
+        3 => "copy",
+        _ => "other",
+    }
 }
 
 #[inline]
@@ -828,10 +1020,11 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-/// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
-    let (mut i, mut calls, mut closed) = (0, 0, false);
+/// Makes the calls of a stream on `list`: how many, whether the last one
+/// closed it, and how many of them drew or dispatched ([`WORK_OPS`]). Once
+/// `left` says so only what must not be lost is done.
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64) {
+    let (mut i, mut calls, mut closed, mut work) = (0, 0, false, 0);
     let mut skip = left();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
@@ -852,6 +1045,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        work += u64::from(WORK_OPS.contains(&op));
         if run_plain(op, list, w) {
             continue;
         }
@@ -932,8 +1126,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
-    (calls, closed)
+    (calls, closed, work)
 }
+
+/// The calls that draw or dispatch ([`translate`]'s count of them).
+const WORK_OPS: [u64; 7] = [
+    Plain::DRAW as u64,
+    Plain::DRAW_INDEXED as u64,
+    Plain::DISPATCH as u64,
+    Plain::DISPATCH_X as u64,
+    Plain::DISPATCH_MESH as u64,
+    Plain::DISPATCH_MESH_X as u64,
+    Plain::EXECUTE_INDIRECT as u64,
+];
 
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
@@ -1042,6 +1247,84 @@ mod tests {
         assert_eq!(LATE[0].load(Relaxed), before[0] + 1);
         assert!(LATE[1].load(Relaxed) - before[1] >= 3_000);
         assert!(LATE[2].load(Relaxed) >= 3_000);
+    }
+
+    /// A submitted recording taken by a thread counts the time since its
+    /// submit, or since it last went among the waiting ones if that is
+    /// later; one not submitted counts nothing.
+    #[test]
+    fn submitted_lists_waiting_for_a_thread_are_counted() {
+        let r = Recording::new(0);
+        let before = QUEUED.each_ref().map(|q| q.load(Relaxed));
+        r.picked();
+        assert_eq!(QUEUED[0].load(Relaxed), before[0], "not submitted");
+        let now = crate::host::now_us().max(1);
+        r.submitted_us.store(now, Relaxed);
+        // Queued again 10 ms after the submit: the wait is from there.
+        r.queued_us.store(now + 10_000, Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        r.picked();
+        assert_eq!(QUEUED[0].load(Relaxed), before[0] + 1);
+        let waited = QUEUED[1].load(Relaxed) - before[1];
+        assert!(waited < 10_000, "from the later of the two: {waited}");
+        r.queued_us.store(0, Relaxed);
+        r.picked();
+        assert!(QUEUED[1].load(Relaxed) - before[1] - waited >= 15_000);
+    }
+
+    /// The longest list is kept with what it was made of; a shorter one
+    /// after it does not take its place, and the line takes it away.
+    #[test]
+    fn the_longest_list_is_named_with_its_calls_and_waits() {
+        // (Far longer than any other test's.)
+        let long = Recording::new(2);
+        long.calls.store(900, Relaxed);
+        long.work.store(300, Relaxed);
+        long.waited_us.store(4_000, Relaxed);
+        long.began_us.store(crate::host::now_us().max(1), Relaxed);
+        let lists = LONG_LISTS.load(Relaxed);
+        long.finished(u64::MAX / 2);
+        assert!(LONG_LISTS.load(Relaxed) > lists);
+        let short = Recording::new(0);
+        short.calls.store(5, Relaxed);
+        short.finished(u64::MAX / 4);
+        let kept = *held(&LONGEST);
+        assert_eq!(
+            (kept.busy, kept.calls, kept.work, kept.waited, kept.kind),
+            (u64::MAX / 2, 900, 300, 4_000, 2)
+        );
+        assert_eq!(std::mem::take(&mut *held(&LONGEST)), kept);
+        assert_eq!(*held(&LONGEST), Longest::default());
+    }
+
+    /// Draws and dispatches are counted among the calls of a stream.
+    #[test]
+    fn draws_and_dispatches_are_counted() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        f.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        f.put(Plain::DRAW_INDEXED as u64, &[3, 1, 0, 0, 0]);
+        let s = std::mem::take(&mut f.words);
+        // (Left: nothing is made, the calls are only counted.)
+        let (calls, closed, work) = translate(std::ptr::null(), &s, || true);
+        assert_eq!((calls, closed, work), (3, false, 0), "skipped calls are no work");
+        assert!(WORK_OPS.contains(&(Plain::EXECUTE_INDIRECT as u64)));
+        assert!(!WORK_OPS.contains(&(Plain::DRAW as u64 + 100)));
+    }
+
+    /// A submitted list moves from the waiting ones to the urgent ones, in
+    /// the order of the submits; one not waiting is not moved.
+    #[test]
+    fn a_submitted_list_moves_ahead() {
+        let [a, b, c] = [0, 1, 2].map(|_| Arc::new(Recording::new(0)));
+        let mut ready: VecDeque<_> = [a.clone(), b.clone(), c.clone()].into();
+        let mut urgent = VecDeque::new();
+        assert!(move_ahead(&mut ready, &mut urgent, &c));
+        assert!(move_ahead(&mut ready, &mut urgent, &a));
+        assert!(!move_ahead(&mut ready, &mut urgent, &a), "not waiting any more");
+        assert!(ready.len() == 1 && Arc::ptr_eq(&ready[0], &b));
+        assert!(Arc::ptr_eq(&urgent[0], &c) && Arc::ptr_eq(&urgent[1], &a));
     }
 
     /// Every method of the tables that records is written down too: what is

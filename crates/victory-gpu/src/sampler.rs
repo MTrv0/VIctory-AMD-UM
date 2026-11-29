@@ -84,10 +84,21 @@ impl Fields {
 
 /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`
 /// (the console has three more, 6 to 8, border modes of its own, which the
-/// host refuses).
+/// host refuses: 6 half border, 7 mirror once then border, 8 mirror once
+/// then half border). With `VICTORY_SAMPLER_MIRROR_ONCE=1` 7 and 8 mirror
+/// once, as the shader translator's samplers in code of the same hardware
+/// modes do (see `crate::contract::sampler_mirror_once`).
 pub(crate) fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
+    address_mode_as(mode, crate::contract::sampler_mirror_once())
+}
+
+/// [`address_mode`], with 7 and 8 mirrored once or not.
+fn address_mode_as(mode: u32, mirror_once: bool) -> D3D12_TEXTURE_ADDRESS_MODE {
+    const MIRROR_ONCE_BORDER: u32 = 7;
+    const MIRROR_ONCE_HALF_BORDER: u32 = 8;
     match mode {
         1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+        MIRROR_ONCE_BORDER | MIRROR_ONCE_HALF_BORDER if mirror_once => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
     }
 }
@@ -126,6 +137,28 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The console's own border modes (6 to 8): clamped as before; with
+    /// `VICTORY_SAMPLER_MIRROR_ONCE` 7 and 8 mirror once, as the shader
+    /// translator's samplers in code of the same hardware modes do, and 6
+    /// (half border) still clamps, as there. Unknown ones clamp.
+    #[test]
+    fn console_border_modes_take_their_nearest() {
+        for m in [6, 7, 8, 9, 0] {
+            assert_eq!(address_mode_as(m, false), D3D12_TEXTURE_ADDRESS_MODE_CLAMP, "mode {m}");
+        }
+        assert_eq!(address_mode_as(7, true), D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+        assert_eq!(address_mode_as(8, true), D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+        assert_eq!(address_mode_as(6, true), D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        assert_eq!(address_mode_as(9, true), D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+        assert_eq!(address_mode_as(4, true), D3D12_TEXTURE_ADDRESS_MODE_BORDER);
+        // The translator: hardware 3, 5 and 7 (mirror once, with last texel,
+        // half border or border) mirror once; 4 (clamp, half border) clamps.
+        let address = |m: u32| victory_shader::emit::StaticSampler::from_words([m | m << 3 | m << 6, 0, 0, 0]).address;
+        assert_eq!(address(7), [5; 3]);
+        assert_eq!(address(5), [5; 3]);
+        assert_eq!(address(4), [3; 3]);
+    }
 
     #[test]
     fn console_descriptions_decode() {

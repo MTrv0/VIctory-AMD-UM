@@ -88,6 +88,29 @@ if ($Safe) {
     $settings.VICTORY_STORE_BESIDE = '1'; $settings.VICTORY_COPY_BESIDE = '1'; $settings.VICTORY_ASK_NORESET = '1'
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'; $settings.VICTORY_FINE_TAKE = '1'
     $settings.VICTORY_KEPT_SWEEP = '120'; $settings.VICTORY_BAKE_BY_NAME = '1'
+    # Two more, from another fork (README, credits), after two runs with them of 19 and 10 minutes
+    # on 2026-11-29 (target\runs\reall.log; no error, "nothing wrong seen"):
+    # - The end of each submission (the wait for the heaps' records, the lists sent, the landed
+    #   lists reset) on a thread of its own: 0.9 ms of sending and 2.6 of that wait left the
+    #   submitting thread, which waited for the new thread 0.3 ms a frame.
+    # - A depth plane a later use in the same list reads is drawn from its twin before that use
+    #   (about once a frame it saw the plane a frame old). No cost that shows.
+    # Against the run before at like draw counts the frame is the same within the runs' noise
+    # (49.1 ms against 50.8): neither is a measured gain yet.
+    # To go back: -More @{VICTORY_SEND_STAGE='0'; VICTORY_PLANE_NOW='0'}
+    $settings.VICTORY_SEND_STAGE = '1'; $settings.VICTORY_PLANE_NOW = '1'
+    # The vehicles' missing panels and black paint (doors and hoods gone off trucks and vans, a
+    # body black in full sun, a triangle to the ground). The title binds a mesh's vertex block as
+    # a view without a length, its streams megabytes apart; such a view read zeros past its 4 MiB
+    # line unless it began within 256 KiB of it, and zero positions and part numbers are a part
+    # drawn at the model's origin. Now a view within 1 MiB of the line gets a window of 2 MiB
+    # over it (a van's block of 1.1 MB measured in another fork began 128 KiB before a line; see
+    # the README's credits). A run of 2026-11-29 among trucks and vans: "no panels missing"
+    # (three minutes; the run of 2026-11-28 with a longer reach was right too, every run with
+    # 256 KiB since has had some wrong). It costs about 0.3 GB of commit in windows; the frame's
+    # cost is not measured. Streams farther than 1 MiB past the line are still cut: if a vehicle
+    # is wrong again, try '2560' (more commit) before anything else. To go back: '256'.
+    $settings.VICTORY_ROOT_REACH_KB = '1024'
 }
 # Without the ray-tracing structure builder the title's rays walked structures that were never
 # built, and the screen probes turned what they found into violet light: purple plants, bluish

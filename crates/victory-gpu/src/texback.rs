@@ -164,7 +164,10 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        let _mapping = crate::watch::title_memory_reading();
+        let _mapping = {
+            let _wait = crate::list::thin::timed(crate::list::thin::Cost::Mapping);
+            crate::watch::title_memory_reading()
+        };
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
@@ -231,6 +234,7 @@ fn read_back_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resou
         }
     }
     let made = if size != 0 { size } else { total };
+    let _made = crate::list::thin::timed(crate::list::thin::Cost::ReadBack);
     let buffer = host.read_back_buffer(made)?;
     SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
     Some((buffer, size))

@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod snapsweep;
+
 /// What of title memory a [`Shadow`] holds as of which asking.
 struct Copied {
     /// Per page of title memory from `start`'s on: the write-watch asking
@@ -4058,8 +4060,10 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
+        // (`VICTORY_SNAP_SWEEP`: the same parts, by one sweep.)
+        let swept = snapsweep::on().then(|| snapsweep::parts(self.inside(address, len), &pending, |(a, e)| self.inside(a, e - a)));
         let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
+        for &(a, e) in pending.iter().filter(|_| swept.is_none()) {
             let (a, e) = self.inside(a, e - a);
             let mut rest = Vec::with_capacity(parts.len() + 1);
             for (from, to) in parts {
@@ -4075,6 +4079,9 @@ impl Shadow {
                 }
             }
             parts = rest;
+        }
+        if let Some(swept) = swept {
+            parts = swept;
         }
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -5815,12 +5822,21 @@ struct Entry {
 /// written when a buffer comes, goes or gets its copy: readers share it.
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// The map to change. With `VICTORY_FOUND_SCOPED` whoever changes what an
+/// ask in `[start, end)` finds calls [`scoped::changed`] for that range under
+/// it, before the change ([`scoped`]).
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    let map = crate::list::thin::write_locked(&BUFFERS, crate::list::thin::Cost::Lock);
     // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    if !scoped::scoped_on() {
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
     map
 }
+
+/// Lookups remembered by the stretch they concern, and recent finds
+/// (`VICTORY_FOUND_SCOPED`, `VICTORY_RECENT_FIND`).
+mod scoped;
 
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
@@ -5830,7 +5846,7 @@ const FOUND_MOST: usize = 1024;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+type Found = (u64, u64, (u64, u64), std::sync::Weak<Shadow>);
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -5852,7 +5868,7 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = scoped::stamp(address, len);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
@@ -5861,27 +5877,29 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    (scoped::stamp(address, len) == changed).then_some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+fn remember(address: u64, len: u64, changed: (u64, u64), shadow: &Arc<Shadow>) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_MOST, || (0, 0, (0, 0), std::sync::Weak::new()));
         }
         f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
     });
 }
 
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+    crate::list::thin::read_locked(&BUFFERS, crate::list::thin::Cost::Lock)
 }
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    scoped::changed(start, start + len);
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -5892,7 +5910,11 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    if let Some(end) = map.get(&(start, resource)).map(|e| e.end) {
+        scoped::changed(start, end);
+    }
+    map.remove(&(start, resource));
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5926,8 +5948,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                scoped::changed(key.0, entry.end);
                 gone.extend(entry.shadow.take());
             }
         }
@@ -6111,14 +6134,22 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    if quick && let Some(shadow) = scoped::recent(address, end) {
+        return Some(shadow);
+    }
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { shadow: Some(shadow), end: buffer_end })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, scoped::stamp(address, len), shadow);
+                    if scoped::recent_on()
+                        && let Some(reach) = scoped::reach(&map, *key, *buffer_end)
+                    {
+                        scoped::remember_recent(key.0, reach, *buffer_end, shadow);
+                    }
                 }
                 return Some(shadow.clone());
             }
@@ -6142,6 +6173,7 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
+        scoped::changed(key.0, entry.end);
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -6184,6 +6216,7 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
+        let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
@@ -6505,7 +6538,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
         holder(there, address, end).and_then(|key| map.get(&key).cloned())
     };
     if crate::inplace::parts() {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let map = crate::list::thin::read_locked(&LOOSE, crate::list::thin::Cost::Windows);
         if let Some(shadow) = part(&map) {
             note(&shadow);
             return Some(shadow);
@@ -6513,51 +6546,128 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
     }
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let map = crate::list::thin::read_locked(&LOOSE, crate::list::thin::Cost::Windows);
         if let Some(shadow) = map.get(&named) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    // Or the part of it around the ask that can be.
-    if crate::inplace::parts() {
-        if let Some(shadow) = part(&map) {
-            note(&shadow);
-            return Some(shadow);
+    // With `VICTORY_WINDOW_OUTSIDE` a new window's buffer is made with the
+    // lock let go, and everything chosen again under it after
+    // ([`window_outside`]).
+    let mut made: Option<Shadow> = None;
+    let mut tries = 0;
+    loop {
+        let mut map = crate::list::thin::write_locked(&LOOSE, crate::list::thin::Cost::Windows);
+        let (start, len) = if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if any && fine() && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        };
+        // (Another thread's, made meanwhile: the one buffer made here goes.)
+        if let Some(shadow) = map.get(&(start, len)) {
+            note(shadow);
+            return Some(shadow.clone());
         }
-        if let Some((placed, start, len)) = crate::inplace::place_within(address, end, start, len, unsized_ask) {
+        // In place, if asked for and the window's memory can be opened: the
+        // window is the title's own memory, with nothing to copy.
+        if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
             let shadow = Arc::new(Shadow::placed(placed, start, len, true));
             note(&shadow);
             map.insert((start, len), shadow.clone());
             return Some(shadow);
         }
+        // Or the part of it around the ask that can be.
+        if crate::inplace::parts() {
+            if let Some(shadow) = part(&map) {
+                note(&shadow);
+                return Some(shadow);
+            }
+            if let Some((placed, start, len)) = crate::inplace::place_within(address, end, start, len, unsized_ask) {
+                let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+                note(&shadow);
+                map.insert((start, len), shadow.clone());
+                return Some(shadow);
+            }
+        }
+        // A buffer made for another window than the one chosen now: not this one's.
+        if made.as_ref().is_some_and(|m| (m.start, m.len) != (start, len)) {
+            made = None;
+        }
+        let shadow = match made.take() {
+            Some(shadow) => shadow,
+            // (Twice at most: then made under the lock, as without the switch.)
+            None if tries < 2 && window_outside() => {
+                tries += 1;
+                drop(map);
+                made = Some(window_buffer(start, len)?);
+                continue;
+            }
+            None => window_buffer(start, len)?,
+        };
+        let shadow = Arc::new(shadow);
+        if shadow.card.is_some() {
+            carded(&shadow);
+        }
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
     }
-    // One buffer in the card's memory, filled by the CPU through the bus.
+}
+
+/// Whether a new window's buffer is made with the windows' map let go
+/// (`VICTORY_WINDOW_OUTSIDE=1`; off unless set; `VICTORY_AB` can flip it
+/// while the title runs). Made under the map's write lock, a committed
+/// resource of up to some megabytes (and a wait for it to be resident) held
+/// every translating thread's lookup of every window meanwhile, also of
+/// windows that are there; streaming makes new windows all the time. With
+/// it the buffer is made outside and the choice made again under the lock:
+/// a window another thread put there meanwhile is the one handed out, and
+/// the buffer made here goes at once (a moment of commit, nothing lasting).
+/// What is in place (`crate::inplace`, `crate::port`) is still opened under
+/// the lock.
+fn window_outside() -> bool {
+    #[cfg(test)]
+    if WINDOW_OUTSIDE_TEST.load(Ordering::SeqCst) {
+        return true;
+    }
+    static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if let Some(bit) = crate::ab::bit("VICTORY_WINDOW_OUTSIDE") {
+            return Err(bit);
+        }
+        Ok(std::env::var_os("VICTORY_WINDOW_OUTSIDE").is_some_and(|v| v == "1"))
+    });
+    match *asked {
+        Ok(on) => on,
+        #[cfg(feature = "diagnostics")]
+        Err(bit) => crate::ab::on(bit),
+        #[cfg(not(feature = "diagnostics"))]
+        Err(_) => false,
+    }
+}
+
+/// Tests: [`window_outside`] on whatever the environment says.
+#[cfg(test)]
+static WINDOW_OUTSIDE_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+mod outside_tests;
+
+/// A new window's copy of `[start, start + len)`: one buffer in the card's
+/// memory filled by the CPU through the bus ([`window_mapped_for`]), else a
+/// buffer of the PC's, with one on the card for shaders if there is room
+/// ([`window_card_for`]). Not yet among the windows.
+fn window_buffer(start: u64, len: u64) -> Option<Shadow> {
+    let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
@@ -6565,9 +6675,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -6600,12 +6707,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        carded(&shadow);
-    }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
     Some(shadow)
 }
 

@@ -21,6 +21,24 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+/// AMD's driver keeps what a process compiles where the runs read it only for
+/// the first 10 processes of an executable at a time: the eleventh gets a
+/// cache of its own that the others never read (measured elsewhere on the same
+/// card: the eleventh's and twelfth's pipelines compiled again in 680 and 780
+/// ms, against 0.6 ms for the first ten's). This warm is one of them.
+const DRIVER_CACHE_PARTS: usize = 10;
+/// Compile processes at once unless `VICTORY_WARM_PROCESSES` says otherwise:
+/// with this one, under [`DRIVER_CACHE_PARTS`]. (`cores * 2 / 3` was 10 on
+/// 16 threads, at the limit, and past it with another of ours running.)
+const PROCESSES: usize = 8;
+
+/// The compile processes for `jobs` asked (`--jobs`; else two thirds of the
+/// `cores`), never more than `cap` (`VICTORY_WARM_PROCESSES`, else
+/// [`PROCESSES`]).
+fn processes(jobs: Option<usize>, cores: usize, cap: Option<usize>) -> usize {
+    jobs.unwrap_or(cores * 2 / 3).max(1).min(cap.unwrap_or(PROCESSES).max(1))
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -60,7 +78,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let asked = jobs;
+    let jobs = processes(jobs, cores, std::env::var("VICTORY_WARM_PROCESSES").ok().and_then(|v| v.trim().parse().ok()));
+    if asked.is_some_and(|n| n > jobs) {
+        println!("{jobs} processes, not {}: AMD's driver keeps what a process compiles where the runs read it only for the first {DRIVER_CACHE_PARTS} processes of an executable (VICTORY_WARM_PROCESSES sets the cap)", asked.unwrap_or(0));
+    }
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -154,7 +176,27 @@ fn run_batches(
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
                                 };
-                                bad(n, why);
+                                // AMD's compiler also crashes now and then on pipelines it
+                                // makes alone every time (elsewhere, on the same card: of 58
+                                // listed, 55 made fine alone, and the next full warm listed
+                                // others). One that ended its worker is made again alone, in
+                                // a process of its own, before it is listed as bad for good
+                                // (`VICTORY_WARM_RETRIES`, 2; 0: listed at once).
+                                let mut why = why;
+                                let mut made_alone = false;
+                                for _ in 0..retries() {
+                                    match start(&[n]).and_then(|process| child(process, &each)) {
+                                        Ok(None) => {
+                                            made_alone = true;
+                                            break;
+                                        }
+                                        Ok(Some((_, again))) => why = again,
+                                        Err(_) => break,
+                                    }
+                                }
+                                if !made_alone {
+                                    bad(n, why);
+                                }
                                 rest = after;
                             }
                             Ok(None) => break,
@@ -169,6 +211,12 @@ fn run_batches(
         }
     });
     failure.into_inner().map_or(Ok(()), Err)
+}
+
+/// Times a pipeline that ended its worker is made again alone before it is
+/// listed as bad (`VICTORY_WARM_RETRIES`, 2).
+fn retries() -> usize {
+    std::env::var("VICTORY_WARM_RETRIES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -333,6 +381,8 @@ mod tests {
             1,
             |rest| match rest {
                 [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                // Made again alone (twice), and it crashes each time.
+                [8] => fake_child("exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
@@ -345,6 +395,37 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn a_pipeline_that_crashed_once_and_makes_alone_is_not_listed() {
+        let done = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            |rest| match rest {
+                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [8] => fake_child("echo made 8 4.0 0", Stdio::piped()),
+                [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| panic!("listed {n}: {why}"),
+        )
+        .unwrap();
+        assert_eq!(*lock(&done), [(7, 3.5, true), (8, 4.0, false), (9, 2.0, false)]);
+    }
+
+    /// Never more compile processes than AMD's driver keeps the work of.
+    #[test]
+    fn the_warm_keeps_under_the_drivers_cache_parts() {
+        assert_eq!(processes(None, 16, None), 8);
+        assert_eq!(processes(None, 6, None), 4);
+        assert_eq!(processes(Some(12), 16, None), 8);
+        assert_eq!(processes(Some(3), 16, None), 3);
+        assert_eq!(processes(None, 32, Some(12)), 12);
+        assert_eq!(processes(None, 16, Some(0)), 1);
+        assert!(PROCESSES < DRIVER_CACHE_PARTS);
     }
 
     #[test]

@@ -93,6 +93,37 @@ Fixed here:
   is as before). Faces still show wrong textures at times with it: it is not
   all of that fault. By tippythetaidum, from the same line. Every shader is
   translated again once (version 7).
+- **Vehicles with panels missing or a body black in full sun (2026-11-29).**
+  Doors and hoods gone off some trucks and vans, paint black where a door or
+  a sign on the same vehicle was right, a stray triangle to the ground. The
+  title binds a mesh's vertex block as a view without a length, with its
+  streams megabytes apart; past a 4 MiB line of ours such a view read zeros
+  unless it began within 256 KiB of the line. `scripts\play.ps1` now sets
+  `VICTORY_ROOT_REACH_KB=1024` (a view within 1 MiB of the line gets a window
+  over it): one short run among trucks and vans had none wrong. About 0.3 GB
+  more commit. Streams farther past the line are still cut; `2560` reaches
+  them at more commit. Found fixed the same way in VIctory-NVIDIA, by
+  CristianCiubancan's measurements of a van's block.
+- **From ReTerryDavis's ReVIctory, read on 2026-11-29 (not yet run in the
+  game here).** On with nothing set: the texture unpacker steps 16 lanes at a
+  time with AVX2 (the same bytes as before by test, about twice as fast on one
+  thread; `VICTORY_BCPACK_AVX2=0` is the old one); three faults of the shader
+  translator its instruction tests found (a lane written outside the active
+  ones, the carry of a shift-and-add, float-to-integer conversions that now
+  saturate), so every shader is translated again once (version 8), and those
+  882 tests are kept; a note written without allocating when the system
+  refuses memory (`VICTORY_LAST_WORDS=0`, `VICTORY_RESERVE_MB`); the warm
+  never starts more than 8 processes (the driver reads its cache for the
+  first 10 of an executable) and makes a pipeline again alone when its worker
+  died. Off unless set, each to be judged by a run: a depth plane drawn from
+  its twin before a use in the same list (`VICTORY_PLANE_NOW`), the heap
+  pass's refreshes given to the frame's first list submitted
+  (`VICTORY_SWEEP_FIRST`), tables made again behind a cut
+  (`VICTORY_CUT_TABLES`), steps on the card that wait for a copy at its place
+  (`VICTORY_PLACED_STEPS`), the end of a submission on a thread of its own
+  (`VICTORY_SEND_STAGE`), the title's cache-flush list in the call of its
+  neighbours (`VICTORY_TITLE_SUBMIT_MERGE`), and smaller ones the code names
+  where it reads them. `scripts\test-runs.ps1 -Run reall` tries them together.
 - **A pixel a program has discarded goes on with its neighbours (2026-11-29,
   pull request 4, by jac4e after Serph91P's for the project this one comes
   from).** Sums over a 2x2 block of pixels then read real neighbours: car glass
@@ -374,6 +405,9 @@ is read.
 | `VICTORY_NO_VIGNETTE=1` | Without the dark corners of the title's last pass (its shader is translated again under a name of its own; the others are not). Not run on this PC |
 | `VICTORY_AMBIENT_REFLECT=<0 to 1>` | With `VICTORY_AMBIENT`: a cap on the stand-in light's reflections, against surfaces that shine where no light is (set and empty: the pull request's value; unset: off). Not run on this PC |
 | `VICTORY_XMA_REFILL=0` | Sound streams that ran dry are not refilled, as before 2026-11-28 |
+| `VICTORY_XMA_PRIORITY=time-critical` | The sound decoder's thread at "time critical", as the title's own audio thread, in place of "highest" (the default, as before). From pull request 6: with the title's priorities as it sets them (`VICTORY_TITLE_PRIORITIES=0`) its eight job workers are at "highest" too, and in a fork whose submitting thread is also there (ReVIctory) the sound cut out with the frame rate. Not yet heard to help here, and a long decode at that level holds a processor, so it is off unless set; the log says which priority the thread got |
+| `VICTORY_SIM_STEP_MAX_MS=125` | The game's longest simulation step in ms (the title's is 66.7): below 15 fps the game no longer runs in slow motion. One of 100, 125, 150, 200, 250 (floats the title's read-only data holds; one displacement of one load is changed, no code moves). Off unless set |
+| `VICTORY_NO_SCREEN_OVERLAY=1` | Without the whole-screen texture the title's last pass blends over the picture (its shader translated again under a name of its own, as with `VICTORY_NO_VIGNETTE`): against a dark band at the top of the screen, gone in a run with this and `VICTORY_FG_UI_LAYER=0` together (which of the two did it is not known). Off unless set |
 | `VICTORY_FORMULA_INTEGER=0` | The faces' formula pass without its whole-number translation, as before the night of 2026-11-28 (the log says once which of the two runs) |
 | `VICTORY_BVH_SIZE_ANSWER=0` | With `-RayTracing`: a structure's packed size is not answered at the builder's call, as before the night of 2026-11-28 (`VICTORY_BVH_TRACE=1` writes a count of copies that landed on others every 600 frames) |
 | `VICTORY_QUAD_GUARD=1` | Off. Pixel programs that read a neighbouring pixel inside a branch take their own value where the neighbour is not running, in place of a stale one. Its price: such pixels at an edge take the sharpest level of their texture. The pixel shaders are translated once more under a name of their own. One run, with its pipelines still being made: not judged |
@@ -652,6 +686,20 @@ here.
   tables as whole numbers), **Taynan Piza** (placed pages keep their
   write-watch number), and its own measurements of which settings to run
   together.
+- **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)**
+  (2026-11-29; zeex64's commits, and through it **VIREX**'s two planners from
+  Belobug's project): the AVX2 texture unpacker, the instruction tests and the
+  three translator faults they found, last words, the warm's limit and retry,
+  the depth plane drawn before its use, the heap pass's order, the send stage,
+  the submission merge patch, the translators' cost line and lock work, the
+  checked keep of a moved texture, the stand-ins, the streaming probe, and its
+  notes on the console's interface. Taken by hand, each behind its switch.
+- **Zelbrad** again
+  ([pull request 6](https://github.com/MTrv0/VIctory-AMD-UM/pull/6), ported by
+  them from ReVIctory and their own earlier fixes): the sound decoder's
+  priority as a switch, the game's longest simulation step
+  (`VICTORY_SIM_STEP_MAX_MS`), the screen overlay switch; and for pointing
+  this project at ReVIctory with a measured comparison.
 - **jac4e** (pull request 4 here) and **Serph91P** (the same change for
   avatarmanz/VIctory-7900XTX): discarded pixels that go on with their quad.
 - **hashcat**: AMD FidelityFX frame generation on the host's upscaled frames

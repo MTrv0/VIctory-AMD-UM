@@ -469,7 +469,7 @@ fn cut(this: This, wait: ValueWait) {
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+            .replay_after_cut(host);
     }
 }
 
@@ -2627,22 +2627,36 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
-/// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    defer_write(this, address, Written::Value(u64::from(value)), 4);
-    value_written(this, address, u64::from(value));
+/// GPU timestamp instead, flag 2 the system timestamp: in the 64-bit form,
+/// and in the 32-bit one (the low half) with `VICTORY_WRITE32_TIMESTAMPS=1`
+/// (off: the value argument whatever the flags say, as before).
+extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, flags: u32) {
+    let what = if crate::contract::write32_timestamps() {
+        bop_written(u64::from(value), flags)
+    } else {
+        Written::Value(u64::from(value))
+    };
+    defer_write(this, address, what, 4);
+    if let Written::Value(value) = what {
+        value_written(this, address, value);
+    }
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    const GPU_TIMESTAMP: u32 = 1;
-    const SYSTEM_TIMESTAMP: u32 = 2;
-    let what = match flags {
-        GPU_TIMESTAMP => Written::GpuTimestamp,
-        SYSTEM_TIMESTAMP => Written::SystemTimestamp,
-        _ => Written::Value(value),
-    };
+    let what = bop_written(value, flags);
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);
+    }
+}
+
+/// What a bottom-of-pipe write with `flags` stores.
+fn bop_written(value: u64, flags: u32) -> Written {
+    const GPU_TIMESTAMP: u32 = 1;
+    const SYSTEM_TIMESTAMP: u32 = 2;
+    match flags {
+        GPU_TIMESTAMP => Written::GpuTimestamp,
+        SYSTEM_TIMESTAMP => Written::SystemTimestamp,
+        _ => Written::Value(value),
     }
 }
 
@@ -2695,7 +2709,7 @@ fn value_written(this: This, address: u64, value: u64) {
             list.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
+                .replay_after_cut(host);
         }
     }
     #[cfg(not(windows))]
@@ -2946,6 +2960,29 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// Bottom-of-pipe writes with a timestamp flag store a timestamp, not the
+    /// value argument (the 64-bit form; the 32-bit one only with
+    /// `VICTORY_WRITE32_TIMESTAMPS=1`, which this test does not set: it stores
+    /// the value); without a flag, the value.
+    #[test]
+    fn bottom_of_pipe_writes_honour_the_timestamp_flags() {
+        const SENTINEL: u32 = 0x5eed_f00d;
+        let null = std::ptr::null();
+        for flags in [0, 1, 2] {
+            let mut word = 0u32;
+            write32(null, (&raw mut word) as u64, SENTINEL, 0, flags);
+            assert_eq!(word, SENTINEL, "flags {flags}");
+        }
+        let mut wide = 0u64;
+        write64(null, (&raw mut wide) as u64, u64::from(SENTINEL), 0, 2);
+        assert_ne!(wide, u64::from(SENTINEL));
+        write64(null, (&raw mut wide) as u64, u64::from(SENTINEL), 0, 0);
+        assert_eq!(wide, u64::from(SENTINEL));
+        assert!(matches!(bop_written(7, 3), Written::Value(7)));
+        assert!(matches!(bop_written(7, 1), Written::GpuTimestamp));
+        assert!(matches!(bop_written(7, 2), Written::SystemTimestamp));
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the

@@ -17,6 +17,9 @@ use crate::object::{
 };
 
 pub(crate) mod cast;
+/// The copies the 1,024 cap left without levels their views show (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod capped;
 
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
@@ -174,9 +177,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
         0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
         0 => Swizzle::SW_4KB_S,
-        1 => Swizzle::LINEAR,
-        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
-        _ => return None,
+        l => texture::layout_swizzle(l, crate::contract::layout_more(l))?,
     };
     texture::Texture::new(&TextureDesc {
         dimension,
@@ -1425,8 +1426,13 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
 /// block-compressed formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
+    base_uncapped(desc, first.max(over_cap(desc)))
+}
+
+/// [`base_level`] without [`over_cap`].
+#[cfg(windows)]
+fn base_uncapped(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
-    let first = first.max(over_cap(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1799,6 +1805,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        let _made = crate::list::thin::timed(crate::list::thin::Cost::Texture);
         let clear = r
             .host
             .clear
@@ -1846,11 +1853,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // pick by index among them.
         let mut base = 0;
         let mut prefill = None;
+        #[cfg(feature = "diagnostics")]
+        let mut uncapped = 0;
         if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
+            #[cfg(feature = "diagnostics")]
+            {
+                uncapped = base_uncapped(&r.desc, if first == u32::MAX { 0 } else { first });
+            }
             // The store has its larger levels: made whole at once.
             if over_cap(&r.desc) == 0
                 && base > 0
@@ -1900,6 +1913,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
+            #[cfg(feature = "diagnostics")]
+            capped::made(host.serial, &r.desc, base, uncapped);
         }
         host.filled = fills(&r.desc);
         if host.filled {
@@ -2078,7 +2093,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::list::thin::locked(&PLACED_TEXTURES, crate::list::thin::Cost::Placed);
     let k = if map.contains_key(&(address, key)) { (address, key) } else { (address, *desc) };
     let found = map.get_mut(&k)?;
     // Handed out: not freed for a while ([`placed_let_go`]).
@@ -3044,6 +3059,12 @@ impl HostTexture {
         }
     }
 
+    /// The bytes the card gives it (0 for one made level by level, whose
+    /// tiles are counted there).
+    pub(crate) fn card_bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// A texture made without memory of its own (`crate::tiles`): counted
     /// as a host texture of no bytes.
     fn new_tiled(
@@ -3083,6 +3104,10 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.base > 0 {
+            capped::gone(self.serial);
         }
     }
 }
@@ -4100,7 +4125,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::list::thin::locked(&PLACED_TEXTURES, crate::list::thin::Cost::Placed);
     let k = if map.contains_key(&(address, key)) { (address, key) } else { (address, *desc) };
     let found = map.get_mut(&k)?;
     // Handed out: not freed for a while ([`placed_let_go`]).
@@ -4132,7 +4157,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::list::thin::locked(&PLACED_TEXTURES, crate::list::thin::Cost::Placed);
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     // (`VICTORY_PLACED_TWINS=1` only: the set of every address and
@@ -4439,7 +4464,7 @@ pub(crate) fn placed_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = crate::list::thin::locked(&PLACED_TEXTURES, crate::list::thin::Cost::Placed);
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|found| found.0 as This)
 }
 
@@ -5592,6 +5617,25 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_depth_planes_twin_is_drawn_into_the_plane() {
+        depth_plane_classes(false);
+    }
+
+    /// With `VICTORY_PLANE_NOW`: the same draws in the SAME list as the
+    /// shader that wrote the twin, after a use of the depth texture; the
+    /// plane is drawn there, not when the list closes, and the list says
+    /// that the title's state was taken.
+    #[cfg(windows)]
+    #[test]
+    fn a_depth_planes_twin_is_drawn_before_a_use_in_the_same_list() {
+        depth_plane_classes(true);
+    }
+
+    /// Classes into a depth plane's twin, drawn into the plane, and draws
+    /// tested "equal" against it: in a list of their own after the list
+    /// that wrote the twin has run (`now` false), or in that same list
+    /// after a use of the depth texture (`now`: `VICTORY_PLANE_NOW`).
+    #[cfg(windows)]
+    fn depth_plane_classes(now: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -5771,8 +5815,10 @@ mod tests {
         let list = host.new_list().unwrap();
         assert!(list.twin_use(depth, true, true));
         list.twins_written();
-        list.close();
-        host.execute(&[&list]);
+        if !now {
+            list.close();
+            host.execute(&[&list]);
+        }
 
         // The draws: a triangle over the target at the depth of a class,
         // as the title's lighting places its rectangles.
@@ -5844,11 +5890,24 @@ float4 lit() : SV_Target { return 1.0; }
                 ..Default::default()
             }),
         );
-        let back = host.new_list().unwrap();
+        let back = if now {
+            // The draws' use of the depth texture: the plane is drawn here.
+            let before = crate::host::plane_now::PLANES_NOW.load(Relaxed);
+            crate::host::plane_now::TEST.with(|t| t.set(Some(true)));
+            assert!(list.twin_use(depth, false, true));
+            crate::host::plane_now::TEST.with(|t| t.set(None));
+            assert!(crate::host::plane_now::PLANES_NOW.load(Relaxed) > before);
+            assert!(list.take_title_state_lost());
+            assert!(!list.take_title_state_lost());
+            crate::list::ensure_state(&list, depth, DEPTH_WRITE);
+            list
+        } else {
+            host.new_list().unwrap()
+        };
         // SAFETY: an open list and live resources and views.
         unsafe {
             let l = &back.list;
-            if state != tested {
+            if !now && state != tested {
                 l.ResourceBarrier(&[moved(host_depth, state, tested)]);
             }
             l.ClearRenderTargetView(colour, &[0.0; 4], None);

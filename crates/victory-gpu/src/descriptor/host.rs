@@ -119,7 +119,7 @@ impl Made {
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
-        self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
+        crate::list::thin::locked(&self.locks[lock], crate::list::thin::Cost::Slot)
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -666,6 +666,30 @@ pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::syn
 /// (`VICTORY_KEPT_SWEEP`).
 mod kept;
 pub(crate) use kept::kept_line;
+
+/// A slot written with another texture of the same description kept only
+/// when its bytes say it is the same texture (`VICTORY_KEEP_MOVED`).
+mod moved;
+
+/// The gray stand-in for a slot whose texture waits (`VICTORY_WAIT_STANDIN`).
+mod standin;
+#[cfg(feature = "diagnostics")]
+pub(crate) use standin::line as standin_line;
+
+/// Whether the title makes cube array views (diagnostics lines).
+#[cfg(feature = "diagnostics")]
+mod cube_arrays;
+
+/// Lists that hold what their fresh tables show (`VICTORY_LIST_HOLDS`).
+mod holds;
+pub(crate) use holds::{Held, Runs, let_go, list_holds};
+
+/// A recording's views kept for it while threads turn to others
+/// (`VICTORY_LIST_VIEWS_OWNED`).
+mod owned;
+pub(crate) use owned::list_views_done;
+#[cfg(feature = "diagnostics")]
+pub(crate) use owned::{OWNED_COUNTS, list_views_owned};
 
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
@@ -2462,7 +2486,7 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::list::thin::locked(&self.next, crate::list::thin::Cost::Dynamic);
         let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
@@ -3348,7 +3372,7 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() && self.queued.may(index) {
-                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                let mut textures = crate::list::thin::locked(&self.textures, crate::list::thin::Cost::TextureQueue);
                 if textures.take_out(index) {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
@@ -3388,7 +3412,7 @@ impl HostHeap {
         if !(texture && !read_now) && !self.queued.may(index) {
             return;
         }
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = crate::list::thin::locked(&self.textures, crate::list::thin::Cost::TextureQueue);
         if texture && !read_now {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3658,21 +3682,18 @@ impl HostHeap {
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// `None` (the slot is not made): not a view kept so. With `held` the
+    /// list holds what the slot shows, not the slot ([`Held`]).
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32, held: Option<&mut Held>) -> Option<Listed> {
         if self.sampler {
             return None;
         }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
+            if views.as_ref().is_none_or(|v| v.recording != recording) {
+                *views = Some(owned::switch_list_views(views.take(), recording)?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
@@ -3707,7 +3728,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
+            self.keep_listed(index, made.kept.as_ref(), held);
             Some(made.listed)
         })
     }
@@ -3771,7 +3792,7 @@ impl HostHeap {
         };
         let old = {
             use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = crate::list::thin::locked(slot, crate::list::thin::Cost::Slot);
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
@@ -4207,7 +4228,9 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(keep_shown());
+                    let kept = crate::resource::room_lately()
+                        && kin.kept(keep_shown())
+                        && (kin != Kin::Moved || self.moved_kept(index, (shown, &old), (key, &view)));
                     rewritten(kin, kept);
                     if kept {
                         // Until the texture pass makes the new one, which
@@ -4247,7 +4270,9 @@ impl HostHeap {
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let other = old.as_ref().map(|old| kin(old, &view));
-                let kept = other.is_some_and(|kin| kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown()));
+                let kept = other.is_some_and(|kin| kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown()))
+                    && (other != Some(Kin::Moved)
+                        || old.as_ref().is_some_and(|old| self.moved_kept(index, (shown, old), (key, &view))));
                 if shown != 0 && kept && matches!(other, Some(Kin::Moved | Kin::Other)) {
                     // Another texture until the flip below (`kept`).
                     self.hold(index, handle, key);
@@ -4282,15 +4307,21 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // (Or the stand-in while it waits: `VICTORY_WAIT_STANDIN`.)
+            let mut gray = None;
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+                if later && standin::waits_gray(&view) {
+                    gray = neutral_for(&view, self.at(index));
+                } else {
+                    null_for(&view, self.at(index));
+                }
             }
             self.zero_null_is(index, kept.is_none() && zero_placed(&view));
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(gray));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -5404,6 +5435,8 @@ fn make_twinned(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
+                #[cfg(feature = "diagnostics")]
+                cube_arrays::note(texture, desc.as_ref());
                 // Levels on demand (`crate::tiles`): a texture made level by
                 // level is shown from the first level that is the title's
                 // and has memory, if the title's view starts before it (a
@@ -5797,9 +5830,12 @@ fn same_bytes(old: u64, new: u64) {
     let n: u64 = SEEN.iter().map(|n| n.load(Relaxed)).sum();
     if n.is_multiple_of(1000) {
         let seen: Vec<u64> = SEEN.iter().map(|n| n.load(Relaxed)).collect();
+        let (on, kept, refused, why) = moved::counts();
         tracing::info!(
-            "slots that went on showing another texture until the new one came, since the start: of one of the same kind elsewhere {} had the new one's bytes, {} others, {} not known; of others {}, {}, {}",
-            seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]
+            "slots that went on showing another texture until the new one came, since the start: of one of the same kind elsewhere {} had the new one's bytes, {} others, {} not known; of others {}, {}, {}; \
+             of the same kind elsewhere asked by their bytes (VICTORY_KEEP_MOVED={}): {kept} kept, {refused} refused (sampled places unlike {}, \
+             not readable or zeros {}, the copy's digest not there {}, nothing there {}, the copy not told {}; the rest kept ones whose copy changed)",
+            seen[0], seen[1], seen[2], seen[3], seen[4], seen[5], u8::from(on), why[0], why[1], why[2], why[3], why[4]
         );
     }
 }

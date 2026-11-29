@@ -30,6 +30,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
+mod near;
+#[cfg(feature = "diagnostics")]
+mod submit_asking;
+#[cfg(feature = "diagnostics")]
+pub(crate) use submit_asking::{SubmitAsking, text as submit_asking_text};
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -600,6 +606,8 @@ struct Asking(usize, usize);
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
+        #[cfg(feature = "diagnostics")]
+        let _waiting = submit_asking::Timed::new(submit_asking::HOLD_NS);
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| a < last && first < b) {
             held = waited(0, || {
@@ -695,6 +703,8 @@ struct Askings(Vec<(usize, usize)>);
 impl Askings {
     /// `ranges`: page ranges in order, none touching another ([`merged`]).
     fn hold(ranges: Vec<(usize, usize)>) -> Askings {
+        #[cfg(feature = "diagnostics")]
+        let _waiting = submit_asking::Timed::new(submit_asking::HOLD_NS);
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
             held = waited(0, || {
@@ -841,6 +851,12 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
         }
+        #[cfg(feature = "diagnostics")]
+        submit_asking::tally(&[
+            (submit_asking::KERNEL, 1),
+            (submit_asking::PAGES, ((last - first) * PAGE / KERNEL_PAGE) as u64),
+            (submit_asking::KERNEL_NS, started.elapsed().as_nanos() as u64),
+        ]);
         if failed {
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
@@ -859,6 +875,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
+        #[cfg(feature = "diagnostics")]
+        let walking = std::time::Instant::now();
         let mut pages: Vec<(usize, u16)> = Vec::new();
         for &at in &found[..count] {
             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
@@ -867,6 +885,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        #[cfg(feature = "diagnostics")]
+        submit_asking::tally(&[(submit_asking::WALK_NS, walking.elapsed().as_nanos() as u64)]);
         Some(pages)
     })
 }
@@ -896,6 +916,8 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
 /// The page ranges an asking of `ranges` asks about, in their order: those
 /// not empty and not known by their bits.
 fn pieces_of(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    #[cfg(feature = "diagnostics")]
+    let _choosing = submit_asking::Timed::new(submit_asking::PIECES_NS);
     ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -910,13 +932,15 @@ fn pieces_of(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 /// walks and resets too.
 fn runs_of(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
     let mut runs = Vec::new();
+    // (`VICTORY_ASK_NEAR`: 512 KiB, pinned for the asking under way.)
+    let gap = near::gap();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -956,7 +980,11 @@ fn ask_ahead_pieces(mut pieces: Vec<(usize, usize)>, held: bool) {
     let pages = !held && hold_pages();
     let _all = (!held && !pages).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    // (One bound for the runs and the pages held: `VICTORY_ASK_NEAR`.)
+    let _near = near::Pinned::new();
     let runs = runs_of(&pieces);
+    #[cfg(feature = "diagnostics")]
+    near::count_between(&pieces, &runs);
     let _pages = pages.then(|| Askings::hold(walked_pages(&pieces)));
     for (a, w) in spread_each(runs.len(), |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
@@ -966,6 +994,8 @@ fn ask_ahead_pieces(mut pieces: Vec<(usize, usize)>, held: bool) {
         asked.extend(a);
         written.extend(w);
     }
+    #[cfg(feature = "diagnostics")]
+    let _noting = submit_asking::Timed::new(submit_asking::NOTE_NS);
     note_hot(&written);
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
@@ -1202,6 +1232,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
+    // (One bound for the pages held and the runs asked: `VICTORY_ASK_NEAR`.)
+    let _near = near::Pinned::new();
     if hold_pages() {
         // Both parts under one hold, of the pages they walk and of no others
         // ([`hold_pages`]), the ranges chosen once for both (a range's bits
@@ -1377,10 +1409,16 @@ fn ask_rest_pieces(pieces: &[(usize, usize)], held: bool) {
     let mut alone_ranges: Vec<(usize, usize)> = Vec::new();
     let mut held_ahead = Ahead::new();
     held_ahead.set(std::mem::take(&mut ahead));
+    // (`VICTORY_ASK_NEAR`: those in another found in one pass, not each
+    // against all.)
+    let asks_near = near::on();
     for &(first, last) in pieces {
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
+        if !held_ahead.holds(first, last) && (asks_near || !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b)) {
             alone_ranges.push((first, last));
         }
+    }
+    if asks_near {
+        alone_ranges = near::not_in_another(alone_ranges);
     }
     let mut ahead = held_ahead.take();
     let answers = spread_each(alone_ranges.len(), |r| {
@@ -1398,6 +1436,8 @@ fn ask_rest_pieces(pieces: &[(usize, usize)], held: bool) {
             ahead.push((first, last));
         }
     }
+    #[cfg(feature = "diagnostics")]
+    let _noting = submit_asking::Timed::new(submit_asking::NOTE_NS);
     note_hot(&written);
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -1439,6 +1479,7 @@ fn alone(start: usize, end: usize, pages: usize, took: std::time::Duration) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn alone_line(frames: f64) {
     let all = ALONE.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let between = near::BETWEEN.swap(0, std::sync::atomic::Ordering::Relaxed);
     if all.is_empty() {
         return;
     }
@@ -1454,11 +1495,13 @@ pub(crate) fn alone_line(frames: f64) {
         .collect();
     tracing::info!(
         "ranges a submission's asking asks about alone, per frame: {:.1} askings of {} ranges, {:.1} pages of 64 KiB found written, \
-         {:.2} ms; the costliest: {}",
+         {:.2} ms; {:.1} MB that nobody asked for between those asked about together (VICTORY_ASK_NEAR is {}); the costliest: {}",
         n as f64 / frames,
         all.len(),
         pages as f64 / frames,
         us as f64 / 1e3 / frames,
+        between as f64 / 1024.0 / frames,
+        if near::on() { "on" } else { "off" },
         top.join("; ")
     );
 }

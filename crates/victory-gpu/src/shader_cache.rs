@@ -181,6 +181,23 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // So are the f32 denormal mode a translation declares
+        // (`VICTORY_F32_DENORM=ftz|preserve`) and compute samples taking
+        // gradients from the quad of lanes (`VICTORY_CS_DERIVATIVES=1`): only
+        // while set, so that the translations cached without them are still
+        // served without them.
+        if let Some(mode) = victory_shader::emit::f32_denorm() {
+            tracing::info!(mode, "VICTORY_F32_DENORM: translations declare this f32 denormal mode");
+            bytes.extend_from_slice(b"VICTORY_F32_DENORM=");
+            bytes.extend_from_slice(mode.as_bytes());
+            bytes.push(0);
+        }
+        if victory_shader::emit::cs_derivatives() {
+            tracing::info!(
+                "VICTORY_CS_DERIVATIVES=1: compute samples with an implicit level take gradients from each quad of lanes"
+            );
+            bytes.extend_from_slice(b"VICTORY_CS_DERIVATIVES=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
@@ -256,18 +273,70 @@ fn no_vignette() -> bool {
     })
 }
 
+/// `VICTORY_NO_SCREEN_OVERLAY=1`: leaves out the whole-screen texture the
+/// PostFX composite blends over the picture
+/// (`victory_shader::emit::is_postfx_overlay_container`; an experiment
+/// against a dark band at the top of the screen), keyed only for those
+/// containers as [`no_vignette`].
+fn no_overlay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_SCREEN_OVERLAY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_NO_SCREEN_OVERLAY=1: PostFX composite screen overlay left out");
+        }
+        on
+    })
+}
+
+/// Which PostFX strips apply to `container` (vignette, overlay); `None` for
+/// none. With the vignette alone the cache key is the one it always was.
+fn postfx_strips(container: &[u8]) -> Option<(bool, bool, &'static [u8])> {
+    let vignette = no_vignette() && victory_shader::emit::is_postfx_vignette_container(container);
+    let overlay = no_overlay() && victory_shader::emit::is_postfx_overlay_container(container);
+    postfx_mark(vignette, overlay).map(|mark| (vignette, overlay, mark))
+}
+
+/// The mark of [`postfx_strips`]' key ([`postfx_key`]); `None` for neither.
+fn postfx_mark(vignette: bool, overlay: bool) -> Option<&'static [u8]> {
+    match (vignette, overlay) {
+        (false, false) => None,
+        (true, false) => Some(b"postfx no vignette 1"),
+        (false, true) => Some(b"postfx no overlay 1"),
+        (true, true) => Some(b"postfx no vignette 1 no overlay 1"),
+    }
+}
+
+/// The cache key of a PostFX strip: `build`, then for the quad sample
+/// mask's translation its mark, then `mark`.
+fn postfx_key(build: &[u8; 32], quad_masked: bool, mark: &[u8]) -> [u8; 32] {
+    let mut key = blake3::Hasher::new();
+    key.update(build);
+    if quad_masked {
+        key.update(b"quad sample mask 1 ");
+    }
+    key.update(mark);
+    *key.finalize().as_bytes()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and the cache entry it was read from (none when it was not
 /// cached).
 pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
-    if no_vignette() && victory_shader::emit::is_postfx_vignette_container(container) {
-        let translate = |c: &[u8]| victory_shader::emit::translate_no_vignette(c).map_err(|e| e.to_string());
+    if let Some(shader) = zero_mip_loads(container) {
+        return shader.map(|s| (s, None));
+    }
+    if let Some((vignette, overlay, mark)) = postfx_strips(container) {
+        let translate = |c: &[u8]| {
+            victory_shader::emit::with_postfx_strips(vignette, overlay, || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+        };
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if overlay && SAID.fetch_add(1, Ordering::Relaxed) < 13 {
+            tracing::info!("VICTORY_NO_SCREEN_OVERLAY=1: a PostFX composite translated without its screen overlay");
+        }
         return match CACHE.get() {
             Some(cache) => {
-                let mut key = blake3::Hasher::new();
-                key.update(&build());
-                key.update(b"postfx no vignette 1");
-                cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
+                cached_at(cache, &postfx_key(&build(), false, mark), SOURCE, container, translate, refresh_in_runs())
             }
             None => translate(container).map(|s| (s, None)),
         };
@@ -279,21 +348,52 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, Option<PathBu
     }
 }
 
+/// A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,...`, the 16 hex digits the
+/// logs name a shader by): a program named reads zeros from every level it
+/// loads (the title's culling programs: nothing in front of anything in
+/// their depth pyramid). Translated anew each run and never cached, so the
+/// cache holds no such translation and needs no key for it. None for a
+/// program not named, or with the switch unset.
+fn zero_mip_loads(container: &[u8]) -> Option<Result<HostShader, String>> {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| zero_mip_names(std::env::var("VICTORY_ZERO_MIP_LOADS").ok().as_deref()));
+    if names.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    if !names.contains(&hash) {
+        return None;
+    }
+    tracing::warn!(hash, "VICTORY_ZERO_MIP_LOADS: this program's level reads give zeros");
+    Some(victory_shader::emit::with_zero_mip_loads(|| {
+        victory_shader::emit::translate(container).map_err(|e| e.to_string())
+    }))
+}
+
+/// The hashes `VICTORY_ZERO_MIP_LOADS` names, lower case. Pure, for testing.
+fn zero_mip_names(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
 /// [`host_shader`] for the console's quad sample mask
 /// (`victory_shader::emit::translate_quad_masked`, `crate::pipeline::quad`):
 /// cached under a key of its own ([`build`] and a mark), so the plain
 /// translation's entry of the same container stays as it is.
 #[cfg(windows)]
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
-    if no_vignette() && victory_shader::emit::is_postfx_vignette_container(container) {
-        let translate =
-            |c: &[u8]| victory_shader::emit::translate_quad_masked_no_vignette(c).map_err(|e| e.to_string());
+    if let Some((vignette, overlay, mark)) = postfx_strips(container) {
+        let translate = |c: &[u8]| {
+            victory_shader::emit::with_postfx_strips(vignette, overlay, || victory_shader::emit::translate_quad_masked(c))
+                .map_err(|e| e.to_string())
+        };
         return match CACHE.get() {
             Some(cache) => {
-                let mut key = blake3::Hasher::new();
-                key.update(&build());
-                key.update(b"quad sample mask 1 postfx no vignette 1");
-                cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
+                cached_at(cache, &postfx_key(&build(), true, mark), SOURCE, container, translate, refresh_in_runs())
             }
             None => translate(container).map(|s| (s, None)),
         };
@@ -683,6 +783,39 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
 mod tests {
     use super::*;
 
+    /// The PostFX strips' keys, of the plain translation and of the quad
+    /// sample mask's: with neither switch there is no strip key (the plain
+    /// keys, which this does not touch); with the vignette alone the keys are
+    /// byte for byte those made before the screen overlay's switch (one
+    /// update of the whole mark, as they were made); the overlay's, alone
+    /// or with the vignette, are keys of their own, apart from each other
+    /// and from every plain key.
+    #[test]
+    fn the_postfx_keys_keep_the_vignettes_and_part_the_overlays() {
+        let build = *blake3::hash(b"a translator build").as_bytes();
+        fn once(parts: &[&[u8]]) -> [u8; 32] {
+            let mut key = blake3::Hasher::new();
+            for part in parts {
+                key.update(part);
+            }
+            *key.finalize().as_bytes()
+        }
+        assert_eq!(postfx_mark(false, false), None);
+        let vignette = postfx_mark(true, false).unwrap();
+        assert_eq!(postfx_key(&build, false, vignette), once(&[&build, b"postfx no vignette 1"]));
+        assert_eq!(postfx_key(&build, true, vignette), once(&[&build, b"quad sample mask 1 postfx no vignette 1"]));
+        let plain = [build, once(&[&build, b"quad sample mask 1"])];
+        let mut keys = plain.to_vec();
+        for (v, o) in [(true, false), (false, true), (true, true)] {
+            let mark = postfx_mark(v, o).unwrap();
+            keys.extend([postfx_key(&build, false, mark), postfx_key(&build, true, mark)]);
+        }
+        let mut apart = keys.clone();
+        apart.sort();
+        apart.dedup();
+        assert_eq!(apart.len(), keys.len(), "every key its own");
+    }
+
     fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Ps,
@@ -893,5 +1026,68 @@ mod tests {
         assert_eq!(default_key, key(&[(guard, "0")]), "default is off and matches VICTORY_QUAD_GUARD=0");
         let guard_on = key(&[(guard, "1")]);
         assert_ne!(default_key, guard_on, "VICTORY_QUAD_GUARD=1 must use a key of its own");
+    }
+}
+
+#[cfg(test)]
+mod switch_key_tests {
+    use super::*;
+
+    /// `VICTORY_F32_DENORM` (`ftz`, `preserve`) and `VICTORY_CS_DERIVATIVES=1`
+    /// each give translations a key of their own; unset, or set to a value
+    /// they do not take, they leave the default key, so the caches made
+    /// without them stay. The key is read once a process, so each setting is
+    /// a child run of this test.
+    #[test]
+    fn denormals_and_compute_gradients_key_the_cache_only_while_set() {
+        const CHILD: &str = "VICTORY_CACHE_DENORM_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\ndenorm-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |vars: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "shader_cache::switch_key_tests::denormals_and_compute_gradients_key_the_cache_only_while_set",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_SHADER_KEY")
+            .env_remove("VICTORY_F32_DENORM")
+            .env_remove("VICTORY_CS_DERIVATIVES");
+            for &(name, value) in vars {
+                cmd.env(name, value);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("denorm-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let (denorm, gradients) = ("VICTORY_F32_DENORM", "VICTORY_CS_DERIVATIVES");
+        let default_key = key(&[]);
+        assert_eq!(default_key, key(&[(denorm, "any")]), "a mode it does not take is the default");
+        assert_eq!(default_key, key(&[(gradients, "0")]), "VICTORY_CS_DERIVATIVES=0 is the default");
+        let ftz = key(&[(denorm, "ftz")]);
+        let preserve = key(&[(denorm, "preserve")]);
+        let quads = key(&[(gradients, "1")]);
+        assert_ne!(default_key, ftz);
+        assert_ne!(default_key, preserve);
+        assert_ne!(ftz, preserve);
+        assert_ne!(default_key, quads);
+    }
+
+    #[test]
+    fn zero_mip_loads_names_hashes_by_their_lower_case_digits() {
+        assert!(zero_mip_names(None).is_empty());
+        assert!(zero_mip_names(Some(" , ")).is_empty());
+        assert_eq!(
+            zero_mip_names(Some("731A39171B568298, 0123456789abcdef,")),
+            ["731a39171b568298", "0123456789abcdef"]
+        );
     }
 }
