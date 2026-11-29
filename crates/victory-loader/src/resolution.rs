@@ -41,7 +41,28 @@
 use crate::frame_rate::Patched;
 
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
-pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+pub const TITLE_MODES: [(u32, u32); 5] = [
+    (1280, 720),
+    (1664, 936),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+/// Sizes `VICTORY_OUTPUT` accepts: the title's own five 16:9 modes, plus the
+/// 21:9 and 32:9 ultrawide sizes (`LARGEST_MODE` rewrites the 3840x2160 entry
+/// so the title picks them natively with Hor+ framing and zero stretching).
+pub const MODES: [(u32, u32); 9] = [
+    (1280, 720),
+    (1664, 936),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+    (2560, 1080),
+    (3440, 1440),
+    (3840, 1080),
+    (5120, 1440),
+];
 
 /// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
 /// (said why).
@@ -49,7 +70,7 @@ pub fn asked_output() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_OUTPUT").ok()?;
     let size = parse_output(&spec);
     if size.is_none() {
-        eprintln!("VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160");
+        eprintln!("VIctory: VICTORY_OUTPUT={spec}: expected 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160, 2560x1080, 3440x1440, 3840x1080 or 5120x1440");
     }
     size
 }
@@ -58,6 +79,26 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
     let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     MODES.contains(&size).then_some(size)
+}
+
+/// `VICTORY_UI_RES=<w>x<h>`: overrides the `(width, height)` reported to the
+/// title's UI resolution event (`HEIGHT_CHANGED` at `+0xd8c3b6`), letting the
+/// HUD scale to a 16:9 size (e.g. `2560x1440`) on 21:9/32:9 monitors while 3D
+/// rendering stays native ultrawide. `None` if unset or invalid.
+pub fn asked_ui_res() -> Option<(u32, u32)> {
+    let spec = std::env::var("VICTORY_UI_RES").ok()?;
+    let size = parse_ui_res(&spec);
+    if size.is_none() {
+        eprintln!("VIctory: VICTORY_UI_RES={spec}: expected <w>x<h> (e.g. 2560x1440 or 1920x1080)");
+    }
+    size
+}
+
+pub fn parse_ui_res(spec: &str) -> Option<(u32, u32)> {
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
 }
 
 /// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
@@ -148,6 +189,53 @@ pub const POOL_CHECK: Site = Site {
 pub fn pool_check_code() -> Vec<u8> {
     let mut c = POOL_CHECK.bytes[..8].to_vec();
     c[6] = 0xeb;
+    c
+}
+
+/// The last of the title's five modes (3840x2160@60), at +0x615c0c0 + 4 * 16:
+/// `(width, height, refresh numerator, denominator)` per entry. A size the
+/// title has no mode for (e.g. 3440x1440) replaces this one so the title's own
+/// selection can pick it natively without clamping to 16:9.
+pub const LARGEST_MODE: Site = Site {
+    at: 0x615c100,
+    what: "the title's largest display mode",
+    bytes: &[
+        0x00, 0x0f, 0x00, 0x00, // 3840
+        0x70, 0x08, 0x00, 0x00, // 2160
+        0x3c, 0x00, 0x00, 0x00, // 60
+        0x01, 0x00, 0x00, 0x00, // 1
+    ],
+};
+
+/// What goes at [`LARGEST_MODE`] for `width` x `height`.
+pub fn largest_mode_code(width: u32, height: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(LARGEST_MODE.bytes.len());
+    c.extend(width.to_le_bytes());
+    c.extend(height.to_le_bytes());
+    c.extend([0x3c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    c
+}
+
+/// Inside [`HEIGHT_CHANGED`] (`+0xd8c3a0`), at `+0xd8c3b6..+0xd8c3c2`:
+/// `mov ecx, [+0xa9438d0]` (height) and `mov eax, [+0xa9438cc]` (width),
+/// passed into the UI resolution event (`0x32b9b38f` -> `+0xd8f300`).
+pub const UI_RES: Site = Site {
+    at: 0xd8c3b6,
+    what: "UI resolution event size",
+    bytes: &[
+        0x8b, 0x0d, 0x14, 0x75, 0xbb, 0x09, // mov ecx, [+0xa9438d0] (height)
+        0x8b, 0x05, 0x0a, 0x75, 0xbb, 0x09, // mov eax, [+0xa9438cc] (width)
+    ],
+};
+
+/// What goes at [`UI_RES`] for `width` x `height` (12 bytes: `mov ecx, h; mov eax, w; nop; nop`).
+pub fn ui_res_code(width: u32, height: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(UI_RES.bytes.len());
+    c.push(0xb9); // mov ecx, height
+    c.extend(height.to_le_bytes());
+    c.push(0xb8); // mov eax, width
+    c.extend(width.to_le_bytes());
+    c.extend([0x90, 0x90]); // nop ; nop
     c
 }
 
@@ -289,33 +377,11 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
-/// Applies what the switches ask for; a line each in the log and on
-/// standard output.
-///
-/// # Safety
-/// The image of `size` bytes at `base` stays mapped and no thread runs its
-/// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
-    let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
-        }
-    }
-    if let Some(s) = asked_render_scale() {
-        asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
-    }
-    if let Some(s) = asked_ffx_scale() {
-        asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
-    }
-    if let Some(kind) = asked_upscaler() {
-        asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
-    }
-    for (site, code, value) in asked {
+unsafe fn apply_sites(base: usize, size: usize, sites: &[(&Site, Vec<u8>, String)]) {
+    for (site, code, value) in sites {
         // SAFETY: the caller's promise.
-        let done = unsafe { write(base, size, site, &code) };
+        let done = unsafe { write(base, size, site, code) };
         let offset = format!("{:#x}", site.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
@@ -326,6 +392,58 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
+/// Applies only `VICTORY_OUTPUT` (mode table entry, output size, pool check),
+/// leaving upscaler selection and render scale alone (used when `VICTORY_FSR_4K`
+/// has already configured FidelityFX upscaling).
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+#[cfg(windows)]
+pub unsafe fn apply_output(base: usize, size: usize) {
+    let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    if let Some((w, h)) = asked_output() {
+        if !TITLE_MODES.contains(&(w, h)) {
+            asked.push((&LARGEST_MODE, largest_mode_code(w, h), format!("{w}x{h}")));
+        }
+        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+        if (w, h) != (3840, 2160) {
+            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        }
+    }
+    if let Some((uw, uh)) = asked_ui_res() {
+        asked.push((&UI_RES, ui_res_code(uw, uh), format!("{uw}x{uh}")));
+    }
+    if !asked.is_empty() {
+        // SAFETY: the caller's promise.
+        unsafe { apply_sites(base, size, &asked) };
+    }
+}
+
+/// Applies what the switches ask for; a line each in the log and on
+/// standard output.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+#[cfg(windows)]
+pub unsafe fn apply_asked(base: usize, size: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { apply_output(base, size) };
+    let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    if let Some(s) = asked_render_scale() {
+        asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+    }
+    if let Some(s) = asked_ffx_scale() {
+        asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+    }
+    if let Some(kind) = asked_upscaler() {
+        asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    }
+    // SAFETY: the caller's promise.
+    unsafe { apply_sites(base, size, &asked) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,8 +452,33 @@ mod tests {
     fn switches_parse() {
         assert_eq!(parse_output("1920x1080"), Some((1920, 1080)));
         assert_eq!(parse_output(" 2560X1440 "), Some((2560, 1440)));
+        assert_eq!(parse_output("3440x1440"), Some((3440, 1440)));
+        assert_eq!(parse_output("2560x1080"), Some((2560, 1080)));
+        assert_eq!(parse_output("3840x1080"), Some((3840, 1080)));
+        assert_eq!(parse_output("5120x1440"), Some((5120, 1440)));
         assert_eq!(parse_output("1600x900"), None);
         assert_eq!(parse_output("1080p"), None);
+        let c = largest_mode_code(3440, 1440);
+        assert_eq!(c.len(), LARGEST_MODE.bytes.len());
+        assert_eq!(&c[0..4], &3440u32.to_le_bytes());
+        assert_eq!(&c[4..8], &1440u32.to_le_bytes());
+        assert_eq!(largest_mode_code(3840, 2160), LARGEST_MODE.bytes);
+        assert_eq!(parse_ui_res("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_ui_res("1920X1080"), Some((1920, 1080)));
+        assert_eq!(parse_ui_res("100x100"), None);
+        let ui = ui_res_code(2560, 1440);
+        assert_eq!(ui.len(), UI_RES.bytes.len());
+        assert_eq!(ui[0], 0xb9);
+        assert_eq!(&ui[1..5], &1440u32.to_le_bytes());
+        assert_eq!(ui[5], 0xb8);
+        assert_eq!(&ui[6..10], &2560u32.to_le_bytes());
+        assert_eq!(&ui[10..12], &[0x90, 0x90]);
+        let ui_target = |op_end: usize| {
+            (UI_RES.at + op_end) as i64
+                + i64::from(i32::from_le_bytes(UI_RES.bytes[op_end - 4..op_end].try_into().unwrap()))
+        };
+        assert_eq!(ui_target(6), SCREEN_HEIGHT as i64);
+        assert_eq!(ui_target(12), (SCREEN_HEIGHT - 4) as i64);
         assert_eq!(parse_render_scale("0.67"), Some(0.67));
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
         assert_eq!(parse_render_scale("1"), Some(1.0));

@@ -213,10 +213,36 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// `VICTORY_NO_VIGNETTE=1`: strips Rockstar's inline `ApplyVignette` block in
+/// the 13 `PS_Composite*` / `PS_LateComposite` pixel shaders, keyed only for
+/// those containers so all other cached shaders and pipelines stay untouched.
+fn no_vignette() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_VIGNETTE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_NO_VIGNETTE=1: PostFX composite vignette disabled");
+        }
+        on
+    })
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and the cache entry it was read from (none when it was not
 /// cached).
 pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
+    if no_vignette() && victory_shader::emit::is_postfx_vignette_container(container) {
+        let translate = |c: &[u8]| victory_shader::emit::translate_no_vignette(c).map_err(|e| e.to_string());
+        return match CACHE.get() {
+            Some(cache) => {
+                let mut key = blake3::Hasher::new();
+                key.update(&build());
+                key.update(b"postfx no vignette 1");
+                cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
+            }
+            None => translate(container).map(|s| (s, None)),
+        };
+    }
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached_at(cache, &build(), SOURCE, container, translate, refresh_in_runs()),
@@ -230,6 +256,19 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, Option<PathBu
 /// translation's entry of the same container stays as it is.
 #[cfg(windows)]
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
+    if no_vignette() && victory_shader::emit::is_postfx_vignette_container(container) {
+        let translate =
+            |c: &[u8]| victory_shader::emit::translate_quad_masked_no_vignette(c).map_err(|e| e.to_string());
+        return match CACHE.get() {
+            Some(cache) => {
+                let mut key = blake3::Hasher::new();
+                key.update(&build());
+                key.update(b"quad sample mask 1 postfx no vignette 1");
+                cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
+            }
+            None => translate(container).map(|s| (s, None)),
+        };
+    }
     let translate = |c: &[u8]| victory_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => {
