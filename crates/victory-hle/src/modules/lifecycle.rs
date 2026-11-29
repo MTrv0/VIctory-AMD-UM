@@ -96,6 +96,59 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+fn borderless_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BORDERLESS").is_some_and(|v| v == "1"))
+}
+
+fn shape_window(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (u32, u32, i32, i32, i32, i32) {
+    if borderless_asked() && parent.is_null() && width >= 640 && height >= 360 {
+        // SAFETY: plain screen metric queries.
+        let (sw, sh) = unsafe {
+            (
+                wm::GetSystemMetrics(wm::SM_CXSCREEN),
+                wm::GetSystemMetrics(wm::SM_CYSCREEN),
+            )
+        };
+        if sw > 0 && sh > 0 {
+            let full = RECT { left: 0, top: 0, right: sw, bottom: sh };
+            let (fw, fh) = fit_into(&full, width, height);
+            let left = (sw - fw) / 2;
+            let top = (sh - fh) / 2;
+            let clean_style = (style
+                & !(wm::WS_CAPTION
+                    | wm::WS_THICKFRAME
+                    | wm::WS_MINIMIZEBOX
+                    | wm::WS_MAXIMIZEBOX
+                    | wm::WS_SYSMENU))
+                | wm::WS_POPUP;
+            let clean_ex = ex_style
+                & !(wm::WS_EX_DLGMODALFRAME
+                    | wm::WS_EX_CLIENTEDGE
+                    | wm::WS_EX_STATICEDGE
+                    | wm::WS_EX_WINDOWEDGE);
+            tracing::info!(
+                width,
+                height,
+                to = ?(fw, fh),
+                monitor = ?(sw, sh),
+                "title window created borderless fullscreen (VICTORY_BORDERLESS=1)"
+            );
+            return (clean_ex, clean_style, left, top, fw, fh);
+        }
+    }
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    (ex_style, style, x, y, width, height)
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -110,8 +163,9 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height) =
+        shape_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (the size/style fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -136,8 +190,9 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height) =
+        shape_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (the size/style fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,

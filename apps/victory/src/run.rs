@@ -79,8 +79,12 @@ pub fn run(
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading FSR 4.1.2 from {}", dir.display()))?;
         // SAFETY: Windows supports setting the environment across threads.
-        // No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+        // No title code has run or queried DXGI yet. Keep any requested
+        // VICTORY_OUTPUT (e.g. 3440x1440 ultrawide) instead of forcing 4K.
+        let display_mode = victory_loader::resolution::asked_output()
+            .map(|(w, h)| format!("{w}x{h}"))
+            .unwrap_or_else(|| "3840x2160".to_owned());
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", display_mode) };
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
@@ -239,12 +243,19 @@ pub fn run(
         }
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // VICTORY_UPSCALER; each off without it). With VICTORY_FSR_4K set, still
+    // apply VICTORY_OUTPUT (e.g. 3440x1440 ultrawide) while keeping the FSR
+    // preset's upscaler and render scale intact.
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute {
         let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        if fsr.is_some() {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::resolution::apply_output(image.base(), size) };
+        } else {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
