@@ -8,6 +8,8 @@ const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
+    Native,
+    UltraQuality,
     Quality,
     Balanced,
     Performance,
@@ -21,7 +23,7 @@ impl FsrPreset {
             Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
                 .map(Some)
                 .with_context(|| {
-                    format!("VICTORY_FSR_4K={name}: expected quality, balanced, performance or 0")
+                    format!("VICTORY_FSR_4K={name}: expected native, ultra, quality, balanced, performance or 0")
                 }),
             Err(error) => Err(error.into()),
         }
@@ -29,6 +31,8 @@ impl FsrPreset {
 
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
+            "native" | "nativeaa" | "native_aa" => Some(Self::Native),
+            "ultra" | "ultraquality" | "ultra_quality" => Some(Self::UltraQuality),
             "quality" => Some(Self::Quality),
             "balanced" => Some(Self::Balanced),
             "performance" => Some(Self::Performance),
@@ -38,15 +42,19 @@ impl FsrPreset {
 
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::Native => "native",
+            Self::UltraQuality => "ultra",
             Self::Quality => "quality",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
         }
     }
 
-    // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios.
+    // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios (0 = NativeAA so any
+    // SDK render-resolution cap stays >= 0.77x for UltraQuality and 1.0x for Native).
     pub(super) fn mode(self) -> u8 {
         match self {
+            Self::Native | Self::UltraQuality => 0,
             Self::Quality => 1,
             Self::Balanced => 2,
             Self::Performance => 3,
@@ -55,6 +63,8 @@ impl FsrPreset {
 
     pub(super) fn render_scale(self) -> f32 {
         match self {
+            Self::Native => 1.0,
+            Self::UltraQuality => 1.0 / 1.3,
             Self::Quality => 2.0 / 3.0,
             Self::Balanced => 1.0 / 1.7,
             Self::Performance => 0.5,

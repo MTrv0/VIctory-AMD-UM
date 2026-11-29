@@ -552,6 +552,99 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+thread_local! {
+    /// Whether [`translate_plain`] patches out Rockstar's shared PostFX
+    /// `ApplyVignette` branch (`PS_Composite*_97148495` / `PS_LateComposite_f0b98a13`).
+    static NO_VIGNETTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_no_vignette<R>(f: impl FnOnce() -> R) -> R {
+    let before = NO_VIGNETTE.replace(true);
+    let out = f();
+    NO_VIGNETTE.set(before);
+    out
+}
+
+/// Finds Rockstar's shared `ApplyVignette` guard in `PS_Composite*_97148495`
+/// and `PS_LateComposite_f0b98a13`:
+/// `s_buffer_load_dwordx4 s[d:d+3], _, offset=544` -> `s_waitcnt` ->
+/// `s_cmp_eq_u32 s[d+3], 0` -> `s_cbranch_scc1 83` (`0xbf850053`), returning
+/// the branch byte offset and unconditional `s_branch 83` (`0xbf820053`).
+fn find_postfx_vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+    use crate::gfx10::{self, Fields, Operand};
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    for w in insns.windows(4) {
+        let [i0, i1, i2, i3] = w else { continue };
+        if i0.name() != Some("s_buffer_load_dwordx4")
+            || i1.name() != Some("s_waitcnt")
+            || i2.name() != Some("s_cmp_eq_u32")
+            || i3.name() != Some("s_cbranch_scc1")
+        {
+            continue;
+        }
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code: d, dwords: 4 }),
+            offset: 544,
+            ..
+        } = i0.fields(native.wave64)
+        else {
+            continue;
+        };
+        let Fields::Sop { src, .. } = i2.fields(native.wave64) else {
+            continue;
+        };
+        if src.as_slice()
+            == [
+                Operand::Scalar {
+                    code: d.saturating_add(3),
+                    dwords: 1,
+                },
+                Operand::Const(128),
+            ]
+            && i3.words.first().copied() == Some(0xbf85_0053)
+        {
+            return Some((i3.offset, 0xbf82_0053));
+        }
+    }
+    None
+}
+
+/// Whether `container` is one of the PostFX composite pixel programs carrying
+/// the inline `ApplyVignette` block (`VICTORY_NO_VIGNETTE=1`).
+pub fn is_postfx_vignette_container(container: &[u8]) -> bool {
+    if container.len() > 16_384 || !container.windows(9).any(|w| w == b"Composite") {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs
+        .iter()
+        .find(|p| p.stage == HwStage::Ps)
+        .is_some_and(|p| find_postfx_vignette_branch(p).is_some())
+}
+
+/// [`translate`] with the PostFX `ApplyVignette` branch forced to take the
+/// title's `opacity == 0` path (`s_branch 83`). Cached under its own key so
+/// plain translations stay untouched.
+pub fn translate_no_vignette(container: &[u8]) -> Result<HostShader, ShaderError> {
+    with_no_vignette(|| translate(container))
+}
+
+/// [`translate_quad_masked`] combined with [`translate_no_vignette`].
+pub fn translate_quad_masked_no_vignette(container: &[u8]) -> Result<HostShader, ShaderError> {
+    with_no_vignette(|| translate_quad_masked(container))
+}
+
 fn translate_all(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -570,7 +663,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -582,6 +675,11 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if NO_VIGNETTE.get()
+        && let Some((at, word)) = find_postfx_vignette_branch(&native)
+    {
+        native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
