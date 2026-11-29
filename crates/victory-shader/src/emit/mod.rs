@@ -659,6 +659,84 @@ fn with_no_vignette<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+thread_local! {
+    /// Whether [`translate_plain`] patches out the PostFX screen overlay
+    /// branch ([`find_postfx_overlay_branch`]).
+    static NO_OVERLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the PostFX vignette and/or screen overlay patched out.
+pub fn with_postfx_strips<R>(vignette: bool, overlay: bool, f: impl FnOnce() -> R) -> R {
+    let (v, o) = (NO_VIGNETTE.replace(vignette), NO_OVERLAY.replace(overlay));
+    let out = f();
+    NO_VIGNETTE.set(v);
+    NO_OVERLAY.set(o);
+    out
+}
+
+/// The PostFX composite's screen overlay (`VICTORY_NO_SCREEN_OVERLAY=1`): in
+/// `PS_Composite_97148495`, after the night tint, a whole-screen texture is
+/// sampled at the pixel's place (its window from the constants at 1168,
+/// 0x490) and blended over the colour by the weight at 1164 (0x48c), whose
+/// dword it loads with the three before it at 1152 (0x480):
+/// `s_buffer_load_dwordx4 s[d:d+3], _, offset=1152` ... `s_cmp_eq_u32
+/// s[d+3], 0` ... `s_cbranch_scc1` over the blend. Returns the branch's byte
+/// offset and an unconditional `s_branch` to the same place, so the blend
+/// is always left out (as when the title's weight is 0). Between the compare
+/// and the branch only vector instructions and waits may come (nothing else
+/// writes SCC).
+fn find_postfx_overlay_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+    use crate::gfx10::{self, Fields, Operand};
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let load = insns.iter().position(|i| {
+        i.name() == Some("s_buffer_load_dwordx4")
+            && matches!(i.fields(native.wave64), Fields::Smem { data: Some(Operand::Scalar { dwords: 4, .. }), offset: 1152, .. })
+    })?;
+    let Fields::Smem { data: Some(Operand::Scalar { code: d, .. }), .. } = insns[load].fields(native.wave64) else {
+        return None;
+    };
+    let weight = [Operand::Scalar { code: d.saturating_add(3), dwords: 1 }, Operand::Const(128)];
+    let cmp = load
+        + insns[load..].iter().position(|i| {
+            i.name() == Some("s_cmp_eq_u32") && matches!(i.fields(native.wave64), Fields::Sop { ref src, .. } if src.as_slice() == weight)
+        })?;
+    for i in &insns[cmp + 1..] {
+        match i.name() {
+            Some("s_cbranch_scc1") => {
+                let word = *i.words.first()?;
+                return Some((i.offset, 0xbf82_0000 | (word & 0xffff)));
+            }
+            Some(name) if name.starts_with("v_") || name == "s_waitcnt" || name == "s_nop" => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `container` is a PostFX composite pixel program carrying the
+/// screen overlay ([`find_postfx_overlay_branch`]).
+pub fn is_postfx_overlay_container(container: &[u8]) -> bool {
+    if container.len() > 16_384 || !container.windows(9).any(|w| w == b"Composite") {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs
+        .iter()
+        .find(|p| p.stage == HwStage::Ps)
+        .is_some_and(|p| find_postfx_overlay_branch(p).is_some())
+}
+
 /// Finds the title's shared `ApplyVignette` guard in `PS_Composite*_97148495`
 /// and `PS_LateComposite_f0b98a13`:
 /// `s_buffer_load_dwordx4 s[d:d+3], _, offset=544` -> `s_waitcnt` ->
@@ -873,6 +951,11 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         })?;
     if NO_VIGNETTE.get()
         && let Some((at, word)) = find_postfx_vignette_branch(&native)
+    {
+        native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    if NO_OVERLAY.get()
+        && let Some((at, word)) = find_postfx_overlay_branch(&native)
     {
         native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }

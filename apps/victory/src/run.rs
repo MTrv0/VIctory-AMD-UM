@@ -245,6 +245,16 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    // Game speed below 15 fps (VICTORY_SIM_STEP_MAX_MS, off without it): the
+    // simulation's longest step, 66.7 ms in the title, so that slow frames
+    // do not slow the game down.
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_step_max_ms() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { victory_loader::frame_rate::apply_step_max(image.base(), size, ms) };
+        println!("game speed: longest simulation step {ms} ms: {done:?}");
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it). With VICTORY_FSR_4K set, still
     // apply VICTORY_OUTPUT (e.g. 3440x1440 ultrawide) while keeping the FSR

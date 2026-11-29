@@ -814,15 +814,28 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
-                    // Run above GPU submitting/helper threads (ABOVE_NORMAL) so
-                    // high CPU load at low FPS never starves XMA ring refills.
+                    // Run above every thread that can fill the processors at
+                    // low FPS, so XMA ring refills are never starved. With the
+                    // title's priorities as it sets them
+                    // (`VICTORY_TITLE_PRIORITIES=0`, play.ps1) its eight job
+                    // workers run at "highest", so "highest" only shared the
+                    // processor with them: in a fork whose submitting thread
+                    // is at "highest" too (ReVIctory's
+                    // `VICTORY_LANE_PRIORITY`), the sound cut out with the
+                    // frame rate. "Time critical", as the title's own audio
+                    // thread; the work is light (a pump every millisecond).
+                    // `VICTORY_XMA_PRIORITY=highest`: as before.
                     #[cfg(windows)]
                     {
                         use windows_sys::Win32::System::Threading::{
                             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                            THREAD_PRIORITY_TIME_CRITICAL,
                         };
+                        let highest = std::env::var("VICTORY_XMA_PRIORITY").is_ok_and(|v| v.trim() == "highest");
+                        let priority = if highest { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_TIME_CRITICAL };
                         // SAFETY: sets only this audio decoder thread's priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        tracing::info!(priority, "XMA decoder thread priority (VICTORY_XMA_PRIORITY=highest: 2)");
                     }
                     loop {
                         xma().pump();

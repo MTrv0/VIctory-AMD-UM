@@ -256,17 +256,52 @@ fn no_vignette() -> bool {
     })
 }
 
+/// `VICTORY_NO_SCREEN_OVERLAY=1`: leaves out the whole-screen texture the
+/// PostFX composite blends over the picture
+/// (`victory_shader::emit::is_postfx_overlay_container`; an experiment
+/// against a dark band at the top of the screen), keyed only for those
+/// containers as [`no_vignette`].
+fn no_overlay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NO_SCREEN_OVERLAY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_NO_SCREEN_OVERLAY=1: PostFX composite screen overlay left out");
+        }
+        on
+    })
+}
+
+/// Which PostFX strips apply to `container` (vignette, overlay); `None` for
+/// none. With the vignette alone the cache key is the one it always was.
+fn postfx_strips(container: &[u8]) -> Option<(bool, bool, &'static [u8])> {
+    let vignette = no_vignette() && victory_shader::emit::is_postfx_vignette_container(container);
+    let overlay = no_overlay() && victory_shader::emit::is_postfx_overlay_container(container);
+    match (vignette, overlay) {
+        (false, false) => None,
+        (true, false) => Some((true, false, b"postfx no vignette 1")),
+        (false, true) => Some((false, true, b"postfx no overlay 1")),
+        (true, true) => Some((true, true, b"postfx no vignette 1 no overlay 1")),
+    }
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and the cache entry it was read from (none when it was not
 /// cached).
 pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
-    if no_vignette() && victory_shader::emit::is_postfx_vignette_container(container) {
-        let translate = |c: &[u8]| victory_shader::emit::translate_no_vignette(c).map_err(|e| e.to_string());
+    if let Some((vignette, overlay, mark)) = postfx_strips(container) {
+        let translate = |c: &[u8]| {
+            victory_shader::emit::with_postfx_strips(vignette, overlay, || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+        };
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if overlay && SAID.fetch_add(1, Ordering::Relaxed) < 13 {
+            tracing::info!("VICTORY_NO_SCREEN_OVERLAY=1: a PostFX composite translated without its screen overlay");
+        }
         return match CACHE.get() {
             Some(cache) => {
                 let mut key = blake3::Hasher::new();
                 key.update(&build());
-                key.update(b"postfx no vignette 1");
+                key.update(mark);
                 cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
             }
             None => translate(container).map(|s| (s, None)),
@@ -285,14 +320,17 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, Option<PathBu
 /// translation's entry of the same container stays as it is.
 #[cfg(windows)]
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
-    if no_vignette() && victory_shader::emit::is_postfx_vignette_container(container) {
-        let translate =
-            |c: &[u8]| victory_shader::emit::translate_quad_masked_no_vignette(c).map_err(|e| e.to_string());
+    if let Some((vignette, overlay, mark)) = postfx_strips(container) {
+        let translate = |c: &[u8]| {
+            victory_shader::emit::with_postfx_strips(vignette, overlay, || victory_shader::emit::translate_quad_masked(c))
+                .map_err(|e| e.to_string())
+        };
         return match CACHE.get() {
             Some(cache) => {
                 let mut key = blake3::Hasher::new();
                 key.update(&build());
-                key.update(b"quad sample mask 1 postfx no vignette 1");
+                key.update(b"quad sample mask 1 ");
+                key.update(mark);
                 cached_at(cache, key.finalize().as_bytes(), SOURCE, container, translate, refresh_in_runs())
             }
             None => translate(container).map(|s| (s, None)),
