@@ -145,6 +145,25 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// Lets go of every empty block now, of textures and of staging, whatever
+/// the rules keep (`crate::host::shed_idle`: an allocation was refused).
+/// The bytes of them. A pool held by another thread is left.
+pub(crate) fn shed() -> u64 {
+    let tick = now();
+    let mut freed = 0;
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        let before = pool.empty_bytes();
+        pool.reclaim(tick, 0, true);
+        freed += before.saturating_sub(pool.empty_bytes());
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        let before = pool.empty_bytes();
+        pool.reclaim(tick, 0, true);
+        freed += before.saturating_sub(pool.empty_bytes());
+    }
+    freed
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
@@ -192,6 +211,13 @@ static SPARE_RULES: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// [`commit_reserve`]. (What is left swings as the page file grows; this is
 /// the judgement the empty blocks already get.)
 static COMMIT_SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether commit was short at the last look ([`COMMIT_SHORT`], once a
+/// second from [`room`]): for what else is kept idle on the PC's memory
+/// (`crate::host`'s scratch chunks).
+pub(crate) fn commit_short() -> bool {
+    COMMIT_SHORT.load(Ordering::Relaxed)
+}
 
 /// `VICTORY_TEXTURE_ROOM_COMMIT=1`: while commit is short ([`COMMIT_SHORT`]),
 /// the free room inside the blocks of textures counts as the card's memory in

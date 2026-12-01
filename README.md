@@ -432,6 +432,9 @@ is read.
 | `VICTORY_LIVE_QUADS=0` | A discarded pixel leaves its program at once, as before pull request 4: without the black flickering light, and without that request's fix for glass; the shaders are made again once |
 | `VICTORY_KEPT_SWEEP=<frames>` | 120 with `play.ps1 -Fast`, not set without. A slot left showing another texture after its swap was lost is made again after that many frames; `0` counts such slots and leaves them |
 | `VICTORY_WORK_PRIORITY=1` | Set by `play.ps1 -Fast`. The threads a frame goes through one priority step higher (the submitting thread at "highest"; landing, sending, settling and translating above normal): 44.7 ms a frame without, 42.6 with, standing in one street (2026-11-29). Not judged driving, and nobody listened to the sound in that run |
+| `VICTORY_KEPT_SWEEP_SAFE=1` | Off unless set; for use with `-Fast`. The sweep above makes a slot again only when its new texture has had an upload and was not made while earlier lists may still run; otherwise the slot is left as it is and looked at again. Built 2026-11-30 after a code reading (an unfilled texture shows the leftovers of its memory block: square tiles of another texture); not yet judged in the game |
+| `VICTORY_SCRATCH_BY_COMMIT=0` | On unless `0`. While Windows has little commit left (the texture pool's rule, `VICTORY_SPARE_COMMIT_MB`), the lists' idle scratch memory is kept to 128 MB instead of 1 GiB. Only memory nothing holds is let go |
+| `VICTORY_SHED_RETRY=1` | Off unless set. When Windows refuses memory at the commit limit (title memory, the buffer shader writes are fetched into, a host list), the idle scratch memory and every empty texture and staging block are let go and the allocation is tried once more, before the title gets a null or the run ends. Not yet judged in the game |
 | `VICTORY_COPY_CLIP=0` | A texture copy larger than its destination level is passed whole, as before 2026-11-29 (still counted in the log) |
 | `VICTORY_PLACE_TAKEN=0` | With `-RayTracing`: a page placed on the card at a submission is sent again at the next look, as before 2026-11-29 |
 | `VICTORY_AMBIENT_TRUE_DEPTH=1` | Off. The stand-in for traced light reads the scene's depth from the resolve's depth view, not its stencil plane. Changes the picture without ray tracing; not looked at in play yet |
@@ -453,6 +456,16 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 
 Build with `--features diagnostics`: without it the memory lines and most of
 the switches in the table above are not in the executable.
+
+For playing, the release build is a little faster: about 4 % more frames a
+second standing at one spot on an RX 9070 XT (27.3 against 26.3, one pair of
+runs, 2026-11-30). It has the frame-time lines but not the memory lines or the
+frame's split, so measure with the diagnostics build.
+
+```powershell
+cargo build --locked --release -p victory
+scriptsplay.ps1 -Exe <path of your copy's executable> -Build release
+```
 
 `scripts\play.ps1 -Fast` adds the eleven newest settings (a shorter frame;
 under "Where it stands" why they are not set without it). `-Safe` leaves out

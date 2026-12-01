@@ -204,6 +204,63 @@ fn has_copy(view: &View) -> bool {
     }
 }
 
+/// Whether a slot whose swap was lost is made from its new view only when
+/// that texture's host copy is safe to show (`VICTORY_KEPT_SWEEP_SAFE=1`;
+/// off: when it is made, as before; A/B-able).
+///
+/// [`has_copy`] says a host copy is there, not that anything was put in it
+/// nor that the lists sent before it was made have run. The title's own
+/// writes are held back for both (`super::show_new_later`,
+/// `super::flip_after_upload`); the sweep made the slot at once: a copy no
+/// upload had filled shows its block's leftovers (another texture's tiles),
+/// and one made that moment in a block is what the device was lost on
+/// (`crate::pool::begun_before`). With this on such a slot is left as it is
+/// and looked at again, like one with no host copy.
+fn sweep_safe() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_KEPT_SWEEP_SAFE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEPT_SWEEP_SAFE").is_some_and(|v| v == "1"))
+}
+
+/// Slots [`sweep_safe`] left as they were, since the start: their new
+/// texture was made while lists sent before it may still run, and no upload
+/// into it had run.
+static HELD_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the host copy of the texture `view` shows ([`has_copy`]) may be
+/// shown by a swept slot now ([`sweep_safe`]). Nothing is made here.
+#[cfg(windows)]
+fn copy_safe(view: &View) -> bool {
+    let this = match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at_made(address, resource)
+        }
+        View::Shader(r, _) => Some(*r as crate::object::This),
+        _ => None,
+    };
+    let Some(copy) = this.and_then(crate::resource::made_copy) else {
+        return false;
+    };
+    if crate::pool::begun_before(&copy.texture).is_some() {
+        HELD_BACK[0].fetch_add(1, Relaxed);
+        return false;
+    }
+    if super::texture_not_filled_yet(view, crate::host::submissions().1) {
+        HELD_BACK[1].fetch_add(1, Relaxed);
+        return false;
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn copy_safe(_: &View) -> bool {
+    true
+}
+
 impl HostHeap {
     /// Slot `index` goes on showing another texture than the one the record
     /// at `handle` (key `key`) views, until that one is made. Under the
@@ -253,7 +310,8 @@ impl HostHeap {
                 continue;
             }
             let view = view_at(key as u32, (key >> 32) as u32);
-            let copy = view.as_ref().is_some_and(has_copy);
+            // (Only a slot about to be made is asked: the counts are of those.)
+            let copy = view.as_ref().is_some_and(|view| has_copy(view) && (!remake || !sweep_safe() || copy_safe(view)));
             if holding.looks > 0 {
                 SWEPT[5].fetch_add(1, Relaxed);
             } else {
@@ -357,7 +415,8 @@ pub(crate) fn kept_line() {
          ({} made from the new view, {} whose new texture had no host copy yet, {} given the neutral texture); {} slots showing another \
          texture than their view names now, {} looks again at them, {} shown with their own texture at a later look; flips whose view the \
          host could not make: {}; {} slots kept showing another texture tracked; the sweep {:.1} us a frame (the longest {:.0} us), {:.1} \
-         looked at a frame",
+         looked at a frame; left as they were for a host copy not safe to show yet (VICTORY_KEPT_SWEEP_SAFE: {}): {} made while lists \
+         sent before it may still run, {} no upload had filled",
         if remake { "made again" } else { "counted only" },
         now[0],
         now[1],
@@ -371,6 +430,9 @@ pub(crate) fn kept_line() {
         SWEEP_TIME[1].load(Relaxed) as f64 / runs / 1e3,
         SWEEP_TIME[2].load(Relaxed) as f64 / 1e3,
         SWEEP_TIME[3].load(Relaxed) as f64 / runs,
+        if sweep_safe() { "on" } else { "off" },
+        HELD_BACK[0].load(Relaxed),
+        HELD_BACK[1].load(Relaxed),
     );
 }
 

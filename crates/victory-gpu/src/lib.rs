@@ -133,7 +133,7 @@ mod threadcpu;
 mod owners;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{on_failure, shed_idle};
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]

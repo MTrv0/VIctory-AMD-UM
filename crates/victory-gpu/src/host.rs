@@ -562,6 +562,10 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    // (After the pool's look at the commit left: its judgement of "short".)
+    if scratch_by_commit() && crate::pool::commit_short() {
+        trim_spare_chunks_to(SPARE_MOST);
+    }
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -2170,7 +2174,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                let limit = spare_limit();
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2190,6 +2194,108 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// Whether the scratch chunks kept idle follow the commit left
+/// (`VICTORY_SCRATCH_BY_COMMIT`, on; 0: by [`keep_freed`] alone, as before).
+/// [`SPARE_KEPT`] is 1 GiB of upload memory, all of it charged to commit,
+/// and was kept whatever was left: the empty texture blocks have followed
+/// the commit left since the sessions that ended at the commit limit
+/// (`crate::pool::room`), these had not. While commit is short
+/// (`crate::pool::commit_short`) [`SPARE_MOST`] is kept, as with
+/// `VICTORY_KEEP_FREED=0`: only chunks no list holds are let go.
+fn scratch_by_commit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_BY_COMMIT").is_none_or(|v| v != "0"))
+}
+
+/// The most bytes of scratch chunks kept while no list holds them, now.
+fn spare_limit() -> u64 {
+    if keep_freed() && !crate::residency::limited_host_ram() && !(scratch_by_commit() && crate::pool::commit_short()) {
+        SPARE_KEPT
+    } else {
+        SPARE_MOST
+    }
+}
+
+/// Since the start: times the scratch chunks kept idle were cut to
+/// [`SPARE_MOST`] for want of commit ([`scratch_by_commit`]), and the bytes
+/// let go.
+pub(crate) static SCRATCH_CUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Lets go of the scratch chunks kept idle past `most` bytes, the ones
+/// given first (a list takes the one given last).
+fn trim_spare_chunks_to(most: u64) {
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut over = spare.bytes.saturating_sub(most);
+        if over == 0 {
+            return;
+        }
+        let mut count = 0;
+        for (_, size) in &spare.kept {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(*size);
+            count += 1;
+        }
+        let freed: Vec<(Chunk, u64)> = spare.kept.drain(..count).collect();
+        spare.bytes -= freed.iter().map(|(_, s)| *s).sum::<u64>();
+        freed
+    };
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    SCRATCH_CUT[0].fetch_add(1, Ordering::Relaxed);
+    SCRATCH_CUT[1].fetch_add(bytes, Ordering::Relaxed);
+    drop(freed);
+}
+
+/// Whether an allocation the host refused is tried once more after what
+/// is kept idle was let go (`VICTORY_SHED_RETRY=1`; off: refused at once, as
+/// before).
+fn shed_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHED_RETRY").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: allocations refused for which idle memory was let go
+/// ([`shed_idle`]), and the bytes of it.
+pub(crate) static SHED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The host refused `bytes` for `what` (title memory at the commit limit, a
+/// buffer or a list of ours): lets go of what nothing holds, the scratch
+/// chunks kept for the next list ([`SPARE`]) and every empty block
+/// of the texture and staging pools, and says
+/// whether the caller should try once more (`VICTORY_SHED_RETRY=1`). The
+/// sessions here run at 0.3 to 1.5 GB of commit left, and a refusal ended
+/// them: null to the title, which faults on it, or [`fail`]. Up to 1 GiB
+/// of chunks alone was idle then. Nothing in use is touched; the next
+/// second's sweep sets the pools' rules again.
+pub fn shed_idle(what: &str, bytes: u64) -> bool {
+    if !shed_retry() {
+        return false;
+    }
+    let before = ALIVE[4].load(Ordering::Relaxed);
+    trim_spare_chunks_to(0);
+    let chunks = before.saturating_sub(ALIVE[4].load(Ordering::Relaxed));
+    let blocks = crate::pool::shed();
+    let n = SHED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    SHED[1].fetch_add(chunks + blocks, Ordering::Relaxed);
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            times = n,
+            asked = bytes,
+            scratch_chunks_let_go = chunks,
+            empty_blocks_let_go = blocks,
+            "the host refused memory for {what}: idle memory let go and the allocation tried once more (VICTORY_SHED_RETRY)"
+        );
+    }
+    true
 }
 
 /// Lets go of the scratch chunks kept idle, when the system is short of
@@ -4533,9 +4639,9 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
-        // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
+        let make = || -> windows::core::Result<Prelude> {
+            // SAFETY: plain object creation.
+            unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                 let list: ID3D12GraphicsCommandList =
@@ -4543,8 +4649,12 @@ impl Host {
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
-            })()
+            }
         };
+        let mut made = make();
+        if made.is_err() && shed_idle("a host list", 0) {
+            made = make();
+        }
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
             Ok(prelude) => {
@@ -5254,7 +5364,10 @@ impl Host {
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            f.buffer = self
+                .shared_buffer(size)
+                .or_else(|| shed_idle("the buffer shader writes are fetched into", size).then(|| self.shared_buffer(size)).flatten())
+                .map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -5577,7 +5690,10 @@ impl Host {
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = self
+                    .shared_buffer(size)
+                    .or_else(|| shed_idle("the buffer shader writes are fetched into", size).then(|| self.shared_buffer(size)).flatten())
+                    .map(|(buffer, data)| (buffer, data as usize, size));
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
