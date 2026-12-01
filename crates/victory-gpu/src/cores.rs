@@ -331,9 +331,86 @@ impl Priority {
     }
 }
 
+/// Whether the threads a frame goes through run one step higher
+/// (`VICTORY_WORK_PRIORITY=1`; off unless set; `VICTORY_AB` can flip it
+/// while the title runs): the submitting thread at "highest" in place of
+/// above normal, and the thread that lands flights, the send stage, the
+/// thread that settles flights and the threads that translate lists at
+/// above normal in place of normal.
+///
+/// Why: reported for a processor of one kind of core (Ryzen 7 5800X3D, RX
+/// 9070 XT, another fork of this line, 13 runs, no ray tracing): 47.5 to
+/// 45.2 ms a frame at equal draws, the card idle behind the submitting
+/// thread 9.4-9.9 to 5.1-5.6 ms, about that PC's spread from run to run.
+/// Here (16 logical processors, 12.9 busy at the median, 11 of them this
+/// process's) the title's threads run at priorities up to 15 and the
+/// submitting thread at above normal. Not measured here.
+///
+/// What it may cost: the sound decoder runs at "highest" too, and the
+/// title's threads wait longer for a processor.
+fn work_raised() -> bool {
+    crate::asked_on!("VICTORY_WORK_PRIORITY")
+}
+
+/// A thread's priority with [`work_raised`]. [`Self::keep`] is called before
+/// each piece of work; it asks the system only when the switch has changed,
+/// and never while the switch has not been on (the thread keeps what it was
+/// started with).
+pub(crate) struct Raised {
+    applied: bool,
+    usual: i32,
+    raised: i32,
+}
+
+impl Raised {
+    /// For the submitting thread (above normal as it is).
+    pub(crate) fn submitting() -> Self {
+        use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+        Self { applied: false, usual: THREAD_PRIORITY_ABOVE_NORMAL, raised: THREAD_PRIORITY_HIGHEST }
+    }
+
+    /// For a thread at normal priority that a frame goes through.
+    pub(crate) fn beside() -> Self {
+        use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+        Self { applied: false, usual: THREAD_PRIORITY_NORMAL, raised: THREAD_PRIORITY_ABOVE_NORMAL }
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        let on = work_raised();
+        if self.applied == on {
+            return;
+        }
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), if on { self.raised } else { self.usual }) };
+        self.applied = on;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "the submitting thread at highest priority, the landing, sending, settling and translating threads above normal (VICTORY_WORK_PRIORITY=1)"
+            );
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_is_raised_only_once_the_switch_is_on() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL};
+        // (The switch is not set in tests: the thread keeps what it has.)
+        std::thread::spawn(|| {
+            let mut raised = Raised::submitting();
+            raised.keep();
+            assert!(!raised.applied);
+            // SAFETY: our own thread.
+            assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, THREAD_PRIORITY_NORMAL);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

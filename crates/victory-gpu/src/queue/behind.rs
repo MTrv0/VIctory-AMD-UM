@@ -265,7 +265,9 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let mut priority = crate::cores::Raised::submitting();
         loop {
+            priority.keep();
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {

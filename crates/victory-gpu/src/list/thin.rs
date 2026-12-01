@@ -553,12 +553,14 @@ fn start() {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             cost::translate_here(true);
+            let mut priority = crate::cores::Raised::beside();
             loop {
                 let Some(recording) = next(extra) else {
                     // Off: asleep, looking at the switch now and then.
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     continue;
                 };
+                priority.keep();
                 recording.picked();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));

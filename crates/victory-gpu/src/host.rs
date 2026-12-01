@@ -3727,7 +3727,9 @@ fn late_helper() {
     };
     // From here on it lands what landings hand it ([`cuts::reset_aside`]).
     LATE_HELPER.store(true, Ordering::Release);
+    let mut priority = crate::cores::Raised::beside();
     loop {
+        priority.keep();
         let target = {
             let mut line = line();
             loop {
@@ -3871,7 +3873,9 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut priority = crate::cores::Raised::beside();
     loop {
+        priority.keep();
         let next = {
             let mut line = line();
             loop {
@@ -10657,6 +10661,7 @@ impl Meter {
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);
+            crate::draw::direct_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);

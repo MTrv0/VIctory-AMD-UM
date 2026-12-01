@@ -775,12 +775,33 @@ fn pool_chunk() -> usize {
 /// (`VICTORY_PORT_CONSTANTS`) is made one stretch of one section
 /// ([`arrange`]), so sections smaller than it (185 MB) leave it where it
 /// is, and it says so: 256 or more with that port.
+///
+/// `VICTORY_SECTION_PIECE_MB` (0, the default: none; at most 2048): a call
+/// for more than `VICTORY_SECTION_MB` gets sections of this many MB instead,
+/// and a call for that much or less stays one section. The title takes the
+/// pages of port 1's heap in a call of their own (2,960 pages, 185 MB), so
+/// that heap stays whole while the 6 GiB of the pools are in small sections.
+/// Why: reported for another fork (i7-12700KF, RTX 3080 Ti) with sections of
+/// 2 MiB: the title's mapping calls held its memory 2.5 ms a frame in place
+/// of about 30, and frames over 100 ms went from about 50 a run to 2-12. Not
+/// measured here. What it costs: a handle and a view of ours for each
+/// section (3,000 at 2 MiB), and more runs of pages cut in two views.
 fn section_chunk(n: usize) -> usize {
-    static PAGES: LazyLock<usize> = LazyLock::new(|| {
-        let mb = std::env::var("VICTORY_SECTION_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
-        mb.min(2048) * MIB / PAGE
+    static PAGES: LazyLock<(usize, usize)> = LazyLock::new(|| {
+        let mb = |name| std::env::var(name).ok().and_then(|v: String| v.trim().parse::<usize>().ok()).unwrap_or(0).min(2048) * MIB / PAGE;
+        (mb("VICTORY_SECTION_MB"), mb("VICTORY_SECTION_PIECE_MB"))
     });
-    if *PAGES == 0 { n } else { *PAGES }
+    chunk_for(n, PAGES.0, PAGES.1)
+}
+
+/// [`section_chunk`] for a call of `n` pages with sections of `whole` pages
+/// and pieces of `piece` pages (0: none of that kind).
+fn chunk_for(n: usize, whole: usize, piece: usize) -> usize {
+    match (whole, piece) {
+        (0, _) => n,
+        (whole, piece) if piece != 0 && n > whole => piece,
+        (whole, _) => whole,
+    }
 }
 
 /// Sections of `chunk` pages at most for `n` pages, in order; all or none.
@@ -2876,6 +2897,23 @@ mod tests {
         drop(b);
         assert_eq!(std::fs::read_dir(&dir).expect("the folder").count(), 0);
         std::fs::remove_dir(&dir).expect("an empty folder");
+    }
+
+    #[test]
+    fn only_calls_larger_than_a_section_are_cut_in_pieces() {
+        let (whole, piece) = (256 * MIB / PAGE, 2 * MIB / PAGE);
+        // As before: one section for each call, or sections of one size.
+        assert_eq!(chunk_for(11_360, 0, 0), 11_360);
+        assert_eq!(chunk_for(11_360, 0, piece), 11_360);
+        assert_eq!(chunk_for(11_360, whole, 0), whole);
+        // With pieces: the 185 MB heap's call stays one section, a pool's
+        // call is cut small.
+        assert_eq!(chunk_for(2_960, whole, piece), whole);
+        assert_eq!(chunk_for(whole, whole, piece), whole);
+        assert_eq!(chunk_for(11_360, whole, piece), piece);
+        let sections = sections_of(5, chunk_for(5, 4, 2), false).expect("sections");
+        assert_eq!(sections.iter().map(|s| s.pages).collect::<Vec<_>>(), [2, 2, 1]);
+        assert_eq!(sections_of(4, chunk_for(4, 4, 2), false).expect("a section").len(), 1);
     }
 
     #[test]

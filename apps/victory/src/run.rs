@@ -278,6 +278,15 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
     }
+    // The title's per-frame constant ring (VICTORY_TITLE_CBV_ALIGN,
+    // VICTORY_TITLE_RING_PAGES; each off without it): constant buffers on
+    // 256 bytes, a bigger ring.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::constant_ring::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

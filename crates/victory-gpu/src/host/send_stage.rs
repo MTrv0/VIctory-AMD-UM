@@ -233,8 +233,10 @@ fn worker() {
     let Some(host) = super::host() else {
         return;
     };
+    let mut priority = crate::cores::Raised::beside();
     loop {
         let job = LINE.next();
+        priority.keep();
         let value = job.value;
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send(host, job))).is_err() {
             super::fail(format_args!("the send stage panicked sending the submission of fence value {value} (VICTORY_SEND_STAGE=1)"));

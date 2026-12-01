@@ -30,7 +30,22 @@ mirrored on the card, and what each copy costs.
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
 
-## Where it stands (2026-11-29)
+## Where it stands (2026-11-30)
+
+**2026-11-30: `scripts\play.ps1` starts without the eleven newest settings;
+`-Fast` sets them.** A tester on an RX 7900 XT who had played the build of
+2026-11-28 for more than twenty hours saw, on the builds after it, screen
+reflections in stale square tiles (puddles, wet wheels), textures that
+trailed, and more hitching. What `play.ps1` had begun to set since that build
+was read against it: the eight settings of 2026-11-29 below, the end of a
+submission on a thread of its own, a depth plane drawn before its use, and
+frame threads at a higher priority. None is proven to be the cause, and which
+it is has not been found; two short runs here without them looked right, so
+they wait behind `-Fast` until someone finds it. The price is what they gave:
+about 5 ms of 52 a frame in the one run of the eight, about 2 of 45 for the
+priorities. The vehicles' fix (`VICTORY_ROOT_REACH_KB=1024`) stays set. If you
+see those faults with `-Fast` and not without, one setting given back at a
+time (`-More @{VICTORY_SEND_STAGE='1'}`) says which: please open an issue.
 
 **After updating to this build the first start is long:** fixes changed
 what the shader translator writes, so every shader is translated again and the
@@ -49,7 +64,7 @@ settings `scripts\play.ps1` sets.
 | Ray tracing on (`-RayTracing`), walking (9,000 draws) | about 77 ms (13 fps) in one run of 7 minutes on the night of 2026-11-28; it was 92 ms on the same route without that night's fix | 27 GB private at the start of that run, 31.8 GB at its end with 0.3 GB of commit left: at the edge of 32 GB |
 | Menus, loading screens | 33 ms (30 fps) | |
 
-**2026-11-29:** one run of 15 minutes with what `scripts\play.ps1` sets now
+**2026-11-29:** one run of 15 minutes with what `scripts\play.ps1 -Fast` sets
 (eight more settings, see "Fixed here"): 47 ms a frame at 7,300 draws in the
 median (21 fps), 9 frames in 10 under 55 ms, private bytes 26.6 GB at most.
 The run before it, on another route, had 52 ms at 7,800 draws and 27.4 GB. One
@@ -66,8 +81,8 @@ want of memory; the frame did not get shorter that day, the memory did.
 
 Fixed here:
 
-- **The frame is shorter with eight settings `scripts\play.ps1` now sets
-  (2026-11-29).** What the title writes into memory the layer guards goes
+- **The frame is shorter with eight settings `scripts\play.ps1 -Fast` sets
+  (2026-11-29; set without `-Fast` until 2026-11-30, see above).** What the title writes into memory the layer guards goes
   through the layer's own view without opening the block
   (`VICTORY_STORE_BESIDE`, `VICTORY_COPY_BESIDE`), an asking of the write
   watch resets only the pages it found (`VICTORY_ASK_NORESET`), renderer ports
@@ -78,13 +93,14 @@ Fixed here:
   never been run together; reading
   [MJ26gaming/victory-rdna4-linux-rt-MJ26](https://github.com/MJ26gaming/victory-rdna4-linux-rt-MJ26),
   which runs them, pointed at them.
-  **Not run on Linux:** that fork leaves port 6 off under Proton; start there
-  with `-More @{VICTORY_PORT_GUARD='0'}` if the title does not come up.
+  **Not run on Linux:** that fork leaves port 6 off under Proton; with `-Fast`
+  start there with `-More @{VICTORY_PORT_GUARD='0'}` if the title does not
+  come up.
 - **A texture slot could go on showing another texture for the rest of a run
   (2026-11-29).** When the swap to a slot's new texture was lost, nothing
   looked again. Such slots are now found and made from their own texture after
-  120 frames (`VICTORY_KEPT_SWEEP=120`, set by `scripts\play.ps1`; `0` only
-  counts them): 918 in a run of 15 minutes. From the VI-BR-PORT line (edsuuu),
+  120 frames (`VICTORY_KEPT_SWEEP=120`, set by `scripts\play.ps1 -Fast`; `0`
+  only counts them): 918 in a run of 15 minutes. From the VI-BR-PORT line (edsuuu),
   by way of MJ26gaming's fork.
 - **16-bit values read through tables move as whole numbers (2026-11-29).**
   The fix for the faces' formula pass covered one program; 77 programs (65 of
@@ -414,7 +430,8 @@ is read.
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
 | `VICTORY_HALF_VIEWS=0` | 16-bit values through tables as before 2026-11-29 (the faces' formula pass then has its own fix again); the shaders are made again once |
 | `VICTORY_LIVE_QUADS=0` | A discarded pixel leaves its program at once, as before pull request 4: without the black flickering light, and without that request's fix for glass; the shaders are made again once |
-| `VICTORY_KEPT_SWEEP=<frames>` | 120 in `play.ps1`. A slot left showing another texture after its swap was lost is made again after that many frames; `0` counts such slots and leaves them |
+| `VICTORY_KEPT_SWEEP=<frames>` | 120 with `play.ps1 -Fast`, not set without. A slot left showing another texture after its swap was lost is made again after that many frames; `0` counts such slots and leaves them |
+| `VICTORY_WORK_PRIORITY=1` | Set by `play.ps1 -Fast`. The threads a frame goes through one priority step higher (the submitting thread at "highest"; landing, sending, settling and translating above normal): 44.7 ms a frame without, 42.6 with, standing in one street (2026-11-29). Not judged driving, and nobody listened to the sound in that run |
 | `VICTORY_COPY_CLIP=0` | A texture copy larger than its destination level is passed whole, as before 2026-11-29 (still counted in the log) |
 | `VICTORY_PLACE_TAKEN=0` | With `-RayTracing`: a page placed on the card at a submission is sent again at the next look, as before 2026-11-29 |
 | `VICTORY_AMBIENT_TRUE_DEPTH=1` | Off. The stand-in for traced light reads the scene's depth from the resolve's depth view, not its stencil plane. Changes the picture without ray tracing; not looked at in play yet |
@@ -437,8 +454,9 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 Build with `--features diagnostics`: without it the memory lines and most of
 the switches in the table above are not in the executable.
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on. `-SeriesS`
+`scripts\play.ps1 -Fast` adds the eleven newest settings (a shorter frame;
+under "Where it stands" why they are not set without it). `-Safe` leaves out
+the faster ways altogether; try it first when something is wrong. `-RayTracing` turns the title's ray-traced indirect light on. `-SeriesS`
 starts the title as a Series S (under "Switches"; not with `-Fsr4K` or
 `-FrameGen`).
 

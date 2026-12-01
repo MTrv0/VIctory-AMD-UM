@@ -300,6 +300,50 @@ $runs = @(
        About = 'ONE RUN for the vehicles: a view that ends within 1 MiB of its 4 MiB line gets a window over the line (256 KiB today), so that what a vehicle''s programs read past the line is the title''s bytes and not zeros. Nothing new built; no picture cost; watch "left to commit". (The first form of this run also flipped VICTORY_KEEP_SHOWN, which the A/B helper turns fully OFF in half its phases: black flicker everywhere. Taken out.)'
        Do = 'Go where trucks and vans drive or are parked (the places you saw panels missing) and stay among them for the whole run; walk round a few, near and far.'
        Look = 'Are panels (doors, hoods, bodies) and paint right on EVERY truck and van now? If one is wrong, say which kind of vehicle and what is missing.' }
+    # ONE RUN for the two things built from the Fluxer reading of 2026-11-29 (-Run cpu1): the
+    # threads a frame goes through one priority step higher, flipping every 20 s (its off is the
+    # plain off), and the title's pools in sections of 2 MiB for the whole run (read once; the
+    # 185 MB heap of port 1 stays one section). Compare the long frames with reall-warm.log.
+    @{ Name = 'cpu1'; Minutes = 12; Extra = $true
+       More = @{ VICTORY_AB = '20,VICTORY_WORK_PRIORITY'; VICTORY_THREAD_CPU = '1'
+                 VICTORY_SECTION_PIECE_MB = '2' }
+       About = 'ONE RUN, two new things: our submitting thread at highest priority and its landing, sending and translating threads above normal, on and off every 20 s (another 9070 XT owner: 47.5 to 45.2 ms); and the title''s memory pools in sections of 2 MiB in place of 256 MB for the whole run (another fork: frames over 100 ms from about 50 a run to 2-12). The picture must be the same.'
+       Do = 'Stand still where you load for the first 6 minutes (no input: the phases are compared), then drive 6 minutes through traffic, turning round now and then (the long frames).'
+       Look = 'Sound: any crackle or drop-out in some 20 s stretches and not others (the priorities). Anything that fails to load or a slower start (the sections). Hitches while driving: fewer than usual?' }
+    # ONE RUN for the title's constant buffers on 256 bytes (-Run cbv; ported from ReVIctory on
+    # 2026-11-29 after a developer's claim of 64.5 -> 38.9 ms). The title's code is patched at
+    # load for the whole run (byte-checked; "all": six places and two allocation entries; a ring
+    # of 64 pages in place of 32), and VICTORY_CBV_DIRECT, which binds the title's own table
+    # slots in place of making each table afresh, flips every 20 s (its off is the plain off).
+    # "cbv256" is the same with the six places only: run it if "cbv" does not start or looks wrong.
+    @{ Name = 'cbv'; Minutes = 10; Extra = $true
+       More = @{ VICTORY_TITLE_CBV_ALIGN = 'all'; VICTORY_TITLE_RING_PAGES = '64'
+                 VICTORY_AB = '20,VICTORY_CBV_DIRECT' }
+       About = 'ONE RUN: the title is patched at load to put its per-draw constant buffers on 256 bytes, and every 20 s our layer turns on and off binding them where the title has them (no copy, no table made afresh: 18,000 tables a frame today). The picture must be the same in both halves.'
+       Do = 'Stand where you load for 5 minutes (traffic and people around if you can), then walk and drive for 5.'
+       Look = 'In some 20 s stretches and not others: props, people or cars flickering, popping, drawn with wrong colours or in wrong places; anything frozen. Hitches of a different kind than usual (the title waiting for its ring).' }
+    @{ Name = 'cbv256'; Minutes = 10; Extra = $true
+       More = @{ VICTORY_TITLE_CBV_ALIGN = '256'; VICTORY_TITLE_RING_PAGES = '64'
+                 VICTORY_AB = '20,VICTORY_CBV_DIRECT' }
+       About = 'As "cbv", with the title patched at its six per-draw places only (not the two allocation entries).'
+       Do = 'As "cbv".'
+       Look = 'As "cbv".' }
+    # "cbva": the other fork's own patch (5 bytes in the ring's fast path: every reservation rounded
+    # up to 256 bytes, so the callers "cbv" does not reach are on 256 too), alone, the ring 24 MiB.
+    @{ Name = 'cbva'; Minutes = 15; Extra = $true
+       More = @{ VICTORY_TITLE_CBV_ALIGN = 'alloc'; VICTORY_TITLE_RING_PAGES = '96'
+                 VICTORY_AB = '20,VICTORY_CBV_DIRECT' }
+       About = 'As "cbv", with the patch a developer of another fork gave us in place of ours: everything the title takes from its constant ring is on 256 bytes, not only what six places ask for. Every 20 s our layer turns binding in place on and off.'
+       Do = 'Stand where you load for the whole 15 minutes if you can (traffic and people around): the frame time is compared between the 20 s halves, and moving spoils it.'
+       Look = 'As "cbv": flicker, wrong colours or places in some 20 s stretches and not others; hitches of a new kind (the title waiting for its ring).' }
+    # "cbve": both together ("cbva" alone left 10,400 tables a frame not on 256 bytes: the ring's
+    # cursor is not kept on 256 by that patch alone; with our entries it should be).
+    @{ Name = 'cbve'; Minutes = 15; Extra = $true
+       More = @{ VICTORY_TITLE_CBV_ALIGN = 'every'; VICTORY_TITLE_RING_PAGES = '96'
+                 VICTORY_AB = '20,VICTORY_CBV_DIRECT' }
+       About = 'As "cbva", with our own patch of the six places and two entries beside the other fork''s: the last try at getting every constant buffer on 256 bytes. Every 20 s our layer turns binding in place on and off.'
+       Do = 'As "cbva": stand where you load for the whole 15 minutes.'
+       Look = 'As "cbv".' }
     # ONE RUN for memory (-Run remem): three settings that were in the tree and never run, each
     # read on a memory line of its own (the windows, the staging of textures, "the rest"), so one
     # run says what each gave. No code is new in it. Compare with reall-warm.log.

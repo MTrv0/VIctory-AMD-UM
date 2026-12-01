@@ -1,6 +1,8 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
+# -Fast         eleven newer, faster settings (about 5 to 7 ms a frame less); the default is without
+#               them since 2026-11-30: a tester saw stale reflections and trailing textures with them
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -SeriesS      the Series S profile (1080p output, less memory asked for); not run on the PC this fork is measured on
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (native, ultra, quality, balanced or performance)
@@ -12,6 +14,7 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
+    [switch]$Fast,
     [switch]$RayTracing,
     [switch]$SeriesS,
     [ValidateSet('native', 'ultra', 'quality', 'balanced', 'performance')][string]$Fsr4K,
@@ -111,6 +114,30 @@ if ($Safe) {
     # cost is not measured. Streams farther than 1 MiB past the line are still cut: if a vehicle
     # is wrong again, try '2560' (more commit) before anything else. To go back: '256'.
     $settings.VICTORY_ROOT_REACH_KB = '1024'
+    # The threads a frame goes through one priority step higher: the submitting thread at
+    # "highest", the threads that land, send, settle and translate lists above normal. Measured
+    # 2026-11-29 (run cpu1, 51 pairs of 20 s phases, standing in a live street, 4,900 draws):
+    # 44.7 ms a frame without, 42.6 with (-2.1, standard error 0.5); the slowest tenth of frames
+    # 58.4 against 51.5 ms; 4.9 % more frames. The sound decoder is at "highest" too and nobody
+    # listened in that run: if the sound crackles, go back with -More @{VICTORY_WORK_PRIORITY='0'}
+    $settings.VICTORY_WORK_PRIORITY = '1'
+    # Without -Fast the eleven newer settings above (the eight of "mjall", the send stage, the
+    # early depth plane, the raised priorities) are NOT set: what is left is the settings of
+    # 2026-11-28 (commit 724c0709) with the vehicles' reach at 1 MiB. A tester on an RX 7900 XT
+    # played those for twenty hours and more, and on what came after saw screen reflections in
+    # stale square tiles (puddles, wheels) and textures that trailed; here, on an RX 9070 XT, the
+    # run without them was "good, panels and textures were good" (2026-11-30). Which of the
+    # eleven it is has not been found, so all wait behind -Fast. What they gave, by their own
+    # runs above: about 5 ms of 52 a frame for the eight (not an A/B) and 2 of 45 for the
+    # priorities. Each unset is the code of that commit (read 2026-11-30). Not taken back: the
+    # shader translator's changes since (versions 6 to 8; VICTORY_LIVE_QUADS='0' and
+    # VICTORY_HALF_VIEWS='0' take two back, and every shader is then translated again).
+    # One of them alone: -More @{VICTORY_WORK_PRIORITY='1'}
+    if (-not $Fast) {
+        foreach ($k in 'VICTORY_STORE_BESIDE', 'VICTORY_COPY_BESIDE', 'VICTORY_ASK_NORESET', 'VICTORY_PORT_GUARD',
+            'VICTORY_PORT_JOURNAL', 'VICTORY_FINE_TAKE', 'VICTORY_KEPT_SWEEP', 'VICTORY_BAKE_BY_NAME',
+            'VICTORY_SEND_STAGE', 'VICTORY_PLANE_NOW', 'VICTORY_WORK_PRIORITY') { $settings.Remove($k) }
+    }
 }
 # Without the ray-tracing structure builder the title's rays walked structures that were never
 # built, and the screen probes turned what they found into violet light: purple plants, bluish

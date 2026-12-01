@@ -222,7 +222,7 @@ pub use crate::frame_rate::Patched;
 /// # Safety
 /// `at..at + code.len()` is code of the title's image (or memory of ours)
 /// that no thread runs yet.
-unsafe fn write_code(at: usize, code: &[u8]) -> Result<(), &'static str> {
+pub(crate) unsafe fn write_code(at: usize, code: &[u8]) -> Result<(), &'static str> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -243,7 +243,7 @@ unsafe fn write_code(at: usize, code: &[u8]) -> Result<(), &'static str> {
 ///
 /// # Safety
 /// The image of `size` bytes at `base` is mapped.
-unsafe fn matches(base: usize, size: usize, offset: usize, bytes: &[u8]) -> Result<bool, &'static str> {
+pub(crate) unsafe fn matches(base: usize, size: usize, offset: usize, bytes: &[u8]) -> Result<bool, &'static str> {
     if offset.checked_add(bytes.len()).is_none_or(|end| end > size) {
         return Err("outside the image");
     }

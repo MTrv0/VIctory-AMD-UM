@@ -4335,6 +4335,26 @@ impl HostHeap {
         self.made.get(index).unwrap_or(0) == 0
     }
 
+    /// Whether title slot `index`, once [`HostHeap::mirror`] has seen the
+    /// record at `handle`, shows `buffer` (`VICTORY_CBV_DIRECT`,
+    /// `crate::draw` `constants_direct`): it is not made from that record
+    /// yet (the mirror makes it now, from the copy found now), or it was and
+    /// views `buffer`. The mirror does nothing for a record it made already,
+    /// so a slot made from the same record earlier keeps the copy found then:
+    /// title memory let go and opened again in place, or a host copy then and
+    /// in place now (or a null view, not on 256 then), is not the buffer a
+    /// table kept at the title's slots must show. (ReVIctory ba0b636.)
+    pub(crate) fn shows_or_unmade(&self, index: u32, handle: u64, buffer: &ID3D12Resource) -> bool {
+        use windows::core::Interface;
+        let key = record_key(handle);
+        if key == 0 || self.made.get(index) != Some(key) {
+            return true;
+        }
+        self.kept.get(index as usize).is_some_and(|slot| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Interface::as_raw) == Some(buffer.as_raw())
+        })
+    }
+
     /// Slot `index` was made: `null_at_zero`, null from a placed shader view
     /// of a texture at address 0 ([`zero_placed`]). Kept in
     /// [`ZERO_NULL_ALIVE`]. Under the lock of `made`; atomics only.
@@ -5282,7 +5302,7 @@ fn twin_uav(
 /// whole 256s, and at most the 64 KiB a shader can index. The host removes
 /// the device for a larger view, and the title's heap holds such sizes in
 /// slots it does not use.
-fn constant_bytes(size: u32) -> u32 {
+pub(crate) fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
 }

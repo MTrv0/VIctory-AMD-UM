@@ -1422,6 +1422,9 @@ fn root_view(list: &HostList, address: u64, srv: bool, compute: bool, p: &HostPi
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
     let gpu = shadow.gpu(address);
+    if !srv {
+        direct_note(if gpu % 256 == 0 { DirectNote::RootBound } else { DirectNote::RootCopied });
+    }
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
@@ -5122,6 +5125,62 @@ impl State {
         }
     }
 
+    /// Whether a table holding constant buffers can keep the title's own
+    /// slots, as tables without them do (`VICTORY_CBV_DIRECT=1`, [`cbv_direct`];
+    /// ReVIctory 8fa87b7): the shader picks none of its slots by index, and
+    /// every constant buffer it names is in title memory in place (renderer
+    /// port 1), on 256 bytes, with the host's view of it inside its memory,
+    /// in a slot of the host's range that does not show an older copy. Then
+    /// the constant buffer view `table_entry`'s mirror makes in the title's
+    /// slot is the host's own (`descriptor::host` `make_twinned`), read where
+    /// the title wrote it when the list runs instead of copied at submission
+    /// (the title's constant ring is written once per allocation, and a page
+    /// is used again only after the card is past it: the title waits for
+    /// one, `victory_loader::constant_ring`). With the
+    /// title's constant buffers put on 256 bytes (the loader's
+    /// `VICTORY_TITLE_CBV_ALIGN=256`) most tables with constant buffers
+    /// qualify; without, only those on 256 by chance. Otherwise: made afresh
+    /// as before, and why.
+    fn constants_direct(&self, group: &TableGroup, compute: bool) -> Result<(), Afresh> {
+        if !group.indexed.is_empty() {
+            return Err(Afresh::Indexed);
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return Err(Afresh::Heap);
+        };
+        let Some(heap) = self.heap_of(table).filter(|h| !h.samplers()) else {
+            return Err(Afresh::Heap);
+        };
+        let Some(host) = heap.host() else {
+            return Err(Afresh::Heap);
+        };
+        for u in group.entries.iter().filter(|u| u.kind == ResourceType::Cbv) {
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(index) = heap.index(handle).filter(|&i| i < host.count()) else {
+                return Err(Afresh::Heap);
+            };
+            let Some(View::Constant(address, size)) =
+                crate::descriptor::view(handle).filter(|v| matches!(v, View::Constant(_, size) if *size > 0))
+            else {
+                return Err(Afresh::Other);
+            };
+            let Some(shadow) = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) else {
+                return Err(Afresh::NotInPlace);
+            };
+            if !shadow.gpu(address).is_multiple_of(256) {
+                return Err(Afresh::Unaligned);
+            }
+            // (The view is of whole 256s: none past the memory it is in.)
+            if !direct_fits(shadow.left(address), size) {
+                return Err(Afresh::Other);
+            }
+            if !host.shows_or_unmade(index, handle, &shadow.buffer) {
+                return Err(Afresh::Stale);
+            }
+        }
+        Ok(())
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -5136,6 +5195,10 @@ impl State {
     ///
     /// A table with a view its shader is shown as the unsigned twin is made
     /// afresh too ([`TablePlan::with_halves`]).
+    ///
+    /// With `VICTORY_CBV_DIRECT=1` ([`cbv_direct`]) a table holding constant
+    /// buffers that are all in title memory in place and on 256 bytes keeps
+    /// the title's slots instead ([`State::constants_direct`]).
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
@@ -5144,18 +5207,33 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        // (Port 5 reads constant buffers as raw bytes, through twins this
+        // does not make.)
+        let direct_on = cbv_direct() && !crate::port_cbv::on();
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => {
-                        halves_shown(group, table)
-                            || self.heap_of(table).is_some_and(|heap| {
-                                heap.host().is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                            })
-                    }
-                    _ => false,
+            // Made afresh whatever its constant buffers: views shown in other
+            // formats, or slots past the host's heap.
+            let other = || match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => {
+                    halves_shown(group, table)
+                        || self.heap_of(table).is_some_and(|heap| {
+                            heap.host().is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                        })
+                }
+                _ => false,
+            };
+            let needs_snapshot = if group.has_cbv && direct_on {
+                let why = match self.constants_direct(group, compute) {
+                    Ok(()) if other() => Some(Afresh::Other),
+                    Ok(()) => None,
+                    Err(why) => Some(why),
                 };
+                direct_count(why);
+                why.is_some()
+            } else {
+                group.has_cbv || other()
+            };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -5394,6 +5472,7 @@ impl State {
                             host.make_null(index);
                             continue;
                         };
+                        direct_note_copy(address, size);
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
@@ -6889,6 +6968,234 @@ mod texspk_tests {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
+}
+
+/// Whether a draw's table whose constant buffers are all in title memory in
+/// place on 256 bytes keeps the title's slots ([`State::constants_direct`]):
+/// `VICTORY_CBV_DIRECT=1`, off by default (on in ReVIctory, 8fa87b7; off
+/// here so that a run without it is the run before it). Off: every table
+/// with a constant buffer is made afresh in dynamic slots, its constant
+/// buffers copied at submission, as before. With
+/// `VICTORY_AB=<s>,VICTORY_CBV_DIRECT` (diagnostics builds) on and off while
+/// the title runs. Never with renderer port 5 (`tables`). Without the
+/// loader's `VICTORY_TITLE_CBV_ALIGN=256` few constant buffers are on 256
+/// bytes, so few tables stay direct: ~18,000 tables with constant buffers a
+/// frame of the city made afresh, and ~11,000 constant copies, were what it
+/// is for (agents-1129 02-translators-tables F10).
+fn cbv_direct() -> bool {
+    static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if let Some(bit) = crate::ab::bit("VICTORY_CBV_DIRECT") {
+            return Err(bit);
+        }
+        Ok(std::env::var_os("VICTORY_CBV_DIRECT").is_some_and(|v| v == "1"))
+    });
+    match *asked {
+        Ok(on) => on,
+        #[cfg(feature = "diagnostics")]
+        Err(bit) => crate::ab::on(bit),
+        #[cfg(not(feature = "diagnostics"))]
+        Err(_) => false,
+    }
+}
+
+/// Whether [`cbv_direct`] is on, or changes in this run (`VICTORY_AB`): its
+/// line is said.
+fn cbv_direct_named() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_CBV_DIRECT").is_some() {
+        return true;
+    }
+    cbv_direct()
+}
+
+/// Why a draw's table with constant buffers was made afresh with
+/// [`cbv_direct`] on, in the order of [`DIRECT_WHY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Afresh {
+    /// A constant buffer not in title memory in place (a host copy), or of
+    /// no memory the layer knows.
+    NotInPlace,
+    /// One in place, not on 256 bytes.
+    Unaligned,
+    /// Its title slot was made from the same record with another copy
+    /// ([`crate::descriptor::host::HostHeap::shows_or_unmade`]).
+    Stale,
+    /// The shader picks slots of the table by an index it computes.
+    Indexed,
+    /// Not a table of a view heap the host mirrors, or a constant buffer's
+    /// slot past the host's heap.
+    Heap,
+    /// A slot read as a constant buffer holding no constant buffer view (or
+    /// one of no bytes), a view reaching past its memory, a view shown in
+    /// another format, or a slot of the table past the host's heap.
+    Other,
+}
+
+const DIRECT_WHY: [&str; 6] =
+    ["not in place", "not on 256 bytes", "slot shows an older copy", "slots picked by index", "not a view heap's or past the host's", "other"];
+
+/// Since the last line, while [`cbv_direct_named`]: tables with constant
+/// buffers kept at the title's slots, then those made afresh by why
+/// ([`Afresh`]); then the constant buffers of tables made afresh copied into
+/// upload memory of ours ([`DirectNote`]: not in place, in place not on 256
+/// bytes, in place on 256); then root constant buffers copied (not on 256
+/// bytes), and bound where they are (on 256).
+const DIRECT_COUNTS: usize = 12;
+static DIRECT: [AtomicU64; DIRECT_COUNTS] = [const { AtomicU64::new(0) }; DIRECT_COUNTS];
+
+/// What [`direct_note`] counts besides tables ([`DIRECT`]'s places 7 on).
+#[derive(Clone, Copy)]
+enum DirectNote {
+    /// A table's constant buffer copied: not in title memory in place.
+    CopiedNotInPlace = 7,
+    /// Copied: in place, not on 256 bytes.
+    CopiedUnaligned,
+    /// Copied: in place on 256, its table made afresh for another reason.
+    CopiedAligned,
+    /// A root constant buffer copied: not on 256 bytes on the host.
+    RootCopied,
+    /// A root constant buffer bound where it is: on 256.
+    RootBound,
+}
+
+std::thread_local! {
+    /// [`DIRECT`] of this thread, added in every 512 notes: a table is
+    /// counted on the translating threads at ~18,000 a frame, which an
+    /// atomic each would make them wait on each other's.
+    static DIRECT_HERE: std::cell::Cell<([u32; DIRECT_COUNTS], u32)> = const { std::cell::Cell::new(([0; DIRECT_COUNTS], 0)) };
+}
+
+fn direct_add(at: usize) {
+    DIRECT_HERE.with(|here| {
+        let (mut counts, mut all) = here.get();
+        counts[at] += 1;
+        all += 1;
+        if all >= 512 {
+            for (total, n) in DIRECT.iter().zip(counts).filter(|&(_, n)| n > 0) {
+                total.fetch_add(u64::from(n), Ordering::Relaxed);
+            }
+            (counts, all) = ([0; DIRECT_COUNTS], 0);
+        }
+        here.set((counts, all));
+    });
+}
+
+/// A table with constant buffers was kept at the title's slots (`None`) or
+/// made afresh, for why.
+fn direct_count(why: Option<Afresh>) {
+    direct_add(why.map_or(0, |w| w as usize + 1));
+}
+
+/// One of [`DirectNote`], when its line is said (nothing counted otherwise).
+fn direct_note(note: DirectNote) {
+    if cbv_direct_named() {
+        direct_add(note as usize);
+    }
+}
+
+/// [`direct_note`] for a table's constant buffer at `address` of `size`
+/// bytes about to be copied.
+fn direct_note_copy(address: u64, size: u32) {
+    if !cbv_direct_named() {
+        return;
+    }
+    let note = match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
+        None => DirectNote::CopiedNotInPlace,
+        Some(s) if !s.gpu(address).is_multiple_of(256) => DirectNote::CopiedUnaligned,
+        Some(_) => DirectNote::CopiedAligned,
+    };
+    direct_add(note as usize);
+}
+
+/// Whether the host's constant buffer view of `size` bytes (whole 256s,
+/// [`crate::descriptor::host::constant_bytes`]) at an address with `left`
+/// bytes of its memory after it stays inside that memory.
+fn direct_fits(left: u64, size: u32) -> bool {
+    u64::from(crate::descriptor::host::constant_bytes(size)) <= left
+}
+
+/// The line of [`direct_line`] for these counts per frame.
+fn direct_text(per_frame: &[f64; DIRECT_COUNTS]) -> String {
+    let afresh: f64 = per_frame[1..7].iter().sum();
+    let why: Vec<String> = DIRECT_WHY.iter().zip(&per_frame[1..7]).map(|(name, n)| format!("{name} {n:.0}")).collect();
+    let n = |note: DirectNote| per_frame[note as usize];
+    let copied = n(DirectNote::CopiedNotInPlace) + n(DirectNote::CopiedUnaligned) + n(DirectNote::CopiedAligned);
+    format!(
+        "constant buffers per frame (VICTORY_CBV_DIRECT): tables holding them {:.0} kept at the title's slots (read in place), {afresh:.0} made afresh \
+         ({}); tables' constant buffers copied into upload memory of ours {copied:.0} (not in place {:.0}, in place but not on 256 bytes {:.0}, \
+         in place on 256 in a table made afresh for another reason {:.0}); root constant buffers copied {:.0} (not on 256 bytes), bound where they are {:.0} \
+         (on 256) (kept and made afresh counted only while it is on, with VICTORY_AB; the copies in either half)",
+        per_frame[0],
+        why.join(", "),
+        n(DirectNote::CopiedNotInPlace),
+        n(DirectNote::CopiedUnaligned),
+        n(DirectNote::CopiedAligned),
+        n(DirectNote::RootCopied),
+        n(DirectNote::RootBound),
+    )
+}
+
+/// For the frame-rate line, a few times a second: tables with constant
+/// buffers kept direct against made afresh, and why ([`cbv_direct`]).
+pub(crate) fn direct_line(frames: f64) {
+    if !cbv_direct_named() {
+        return;
+    }
+    let per_frame = DIRECT.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1e-9));
+    tracing::info!("{}", direct_text(&per_frame));
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+
+    #[test]
+    fn a_direct_view_stays_inside_its_memory() {
+        // Whole 256s: 16 bytes take 256, 272 take 512.
+        assert!(direct_fits(256, 16));
+        assert!(direct_fits(256, 256));
+        assert!(!direct_fits(255, 16));
+        assert!(!direct_fits(511, 272));
+        assert!(direct_fits(512, 272));
+        // At most 64 KiB whatever the title's size says.
+        assert!(direct_fits(64 << 10, u32::MAX));
+    }
+
+    #[test]
+    fn the_line_names_each_why() {
+        let text = direct_text(&[16_000.0, 300.0, 200.0, 10.0, 50.0, 40.0, 100.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert!(text.contains("16000 kept at the title's slots (read in place), 700 made afresh"), "{text}");
+        assert!(text.contains("not in place 300, not on 256 bytes 200, slot shows an older copy 10"), "{text}");
+        assert!(text.contains("other 100"), "{text}");
+        assert!(text.contains("upload memory of ours 6 (not in place 1, in place but not on 256 bytes 2"), "{text}");
+        assert!(text.contains("root constant buffers copied 4 (not on 256 bytes), bound where they are 5"), "{text}");
+        assert_eq!(DIRECT_WHY.len(), Afresh::Other as usize + 1);
+        assert_eq!(DirectNote::CopiedNotInPlace as usize, DIRECT_WHY.len() + 1);
+        assert_eq!(DirectNote::RootBound as usize, DIRECT_COUNTS - 1);
+    }
+
+    #[test]
+    fn counts_reach_the_line_in_steps() {
+        // (This test's thread alone: its own counts.)
+        let before = DIRECT[2].load(Ordering::Relaxed);
+        for _ in 0..511 {
+            direct_count(Some(Afresh::Unaligned));
+        }
+        assert_eq!(DIRECT[2].load(Ordering::Relaxed), before);
+        direct_count(None);
+        assert!(DIRECT[2].load(Ordering::Relaxed) >= before + 511);
+    }
+
+    #[test]
+    fn off_unless_asked() {
+        // No variable in the test's environment: as before.
+        if std::env::var_os("VICTORY_CBV_DIRECT").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert!(!cbv_direct());
+            assert!(!cbv_direct_named());
+        }
+    }
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
