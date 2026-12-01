@@ -13,6 +13,8 @@
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
+# What you chose in the launcher (scripts\launcher.ps1)
+/launcher.json
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/

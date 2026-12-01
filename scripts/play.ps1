@@ -193,6 +193,30 @@ if ($discarded) {
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
+# The log's first lines: the PC, the build and the switches of the run, which a log could not
+# say by itself (README.md, "A log worth sending"). The page file and the commit limit are
+# there because runs end when Windows has no more to commit. No user or computer name.
+try {
+    $os = Get-CimInstance Win32_OperatingSystem; $cpu = @(Get-CimInstance Win32_Processor)[0]
+    $ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+    $page = (Get-CimInstance Win32_PageFileUsage | Measure-Object AllocatedBaseSize -Sum).Sum
+    Write-Host ("PC: $($cpu.Name.Trim()), $($cpu.NumberOfCores) cores, $($cpu.NumberOfLogicalProcessors) threads; " +
+        "$([math]::Round($ram / 1GB)) GB of RAM, $([math]::Round($os.FreePhysicalMemory / 1MB, 1)) free; " +
+        "page file $([math]::Round($page / 1024, 1)) GB; commit limit $([math]::Round($os.TotalVirtualMemorySize / 1MB, 1)) GB, " +
+        "$([math]::Round($os.FreeVirtualMemory / 1MB, 1)) of it free; $($os.Caption) build $($os.BuildNumber)")
+    foreach ($card in Get-CimInstance Win32_VideoController) {
+        Write-Host "Card: $($card.Name), driver $($card.DriverVersion)$(if ($card.DriverDate) { " of $($card.DriverDate.ToString('yyyy-MM-dd'))" })"
+    }
+} catch { Write-Host "PC: could not be read ($($_.Exception.Message))" }
+$source = ''
+if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $PSScriptRoot '..\.git'))) {
+    $short = git -C $PSScriptRoot rev-parse --short HEAD 2>$null
+    if ($short) { $source = "; source $short$(if (git -C $PSScriptRoot status --porcelain -uno 2>$null) { ' with changes not committed' })" }
+}
+$asked = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Exe', 'More', 'Shaders' } | Sort-Object | ForEach-Object {
+        if ($PSBoundParameters[$_] -is [switch]) { if ($PSBoundParameters[$_]) { "-$_" } } else { "-$_ $($PSBoundParameters[$_])" } })
+$asked += @($More.Keys | Sort-Object | ForEach-Object { "$_=$($More[$_])" })
+Write-Host "Build: target\$Build\victory.exe of $((Get-Item $victory).LastWriteTime.ToString('yyyy-MM-dd HH:mm'))$source; asked for: $(if ($asked) { $asked -join ' ' } else { 'nothing beyond the script''s own settings' })"
 try {
     # The warm-up. Without it a start after a new build translates each shader when the title
     # first asks for it and compiles each pipeline when a draw first wants it: a long load and

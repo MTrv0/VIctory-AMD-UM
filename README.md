@@ -446,6 +446,34 @@ You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
 model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
 tools, and your own dump of the title.
 
+### The launcher (UM-Launcher)
+
+Double-click `UM-Launcher.cmd` in this folder. It opens a window with three
+steps, and shows first the one that is not done yet:
+
+1. **Your game.** Name the executable of your own copy (the folder must hold
+   the whole package and be outside this one), and, if you want FSR or frame
+   generation, the folder with AMD's two libraries. The window says what it
+   finds there and writes `victory.toml` for you.
+2. **Build.** It says whether Rust and the C++ build tools are installed
+   (and, if not, installs them with winget on a click, or opens the pages to
+   get them from), then builds `victory.exe` on a click, with the compiler's
+   lines shown in the window. "Get the newest source" is `git pull`.
+3. **Play.** The settings as buttons (standard, fast or safe; ray tracing;
+   Series X or S; FSR; frame generation; which build; the warm-up; a log of
+   the run; other switches as `NAME=value`), a line saying what is missing if
+   something is, and **Play**. The title starts in a console window of its
+   own, as below.
+
+The launcher is a PowerShell script (`scripts\launcher.ps1`), so there is
+nothing to build or install for it, and it does nothing `scripts\play.ps1`
+does not: step 3 shows the command line it runs, to copy into a report. It
+keeps your choices in `launcher.json` here (not committed). Start it the
+normal way, not as administrator. If Windows asks about a file from the
+internet, that is because the folder came out of a downloaded archive.
+
+### By hand
+
 ```powershell
 git clone https://github.com/MTrv0/VIctory-AMD-UM
 cd VIctory-AMD-UM
@@ -498,8 +526,11 @@ A log worth sending:
 - **What you saw and when, by the clock.** "A black wall on screen from 22:24:45
   to 22:25:45, gone on walking nearer" can be found in a log; "some black
   textures" cannot. The log's times are UTC. A screenshot helps.
-- **The PC:** card and its memory, driver version, processor, RAM, the size of
-  the page file, and the commit of the build (`git rev-parse --short HEAD`).
+- **The PC.** `play.ps1` writes it as the log's first lines since 2026-11-30:
+  the processor and its cores, RAM, the page file and the commit limit, each
+  card with its driver version, the Windows build, then the build of
+  `victory.exe`, the commit of the source and the switches asked for. No user
+  or computer name is among them. A log from before that needs them by hand.
 - **Do not build or run tests while the game runs.** On 32 GB the compiler takes
   the commit the title needs, and the run ends with "The paging file is too
   small".
