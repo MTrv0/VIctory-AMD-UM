@@ -10,6 +10,11 @@
 #               unless -Fsr4K names another, and without VICTORY_THIN)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
+# Before the title starts, every shader is translated and the pipelines on record are made (below,
+# "The warm-up"): minutes the first time with a build or with other settings, a second after that.
+# -Shaders      the shader archives to translate (else the files named shaders* beside -Exe)
+# -Record       this run writes down every pipeline the title creates, for the warm-ups after it
+# -NoWarm       start at once, as before 2026-11-30    -WarmOnly   warm up and do not start
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -20,7 +25,11 @@ param(
     [ValidateSet('native', 'ultra', 'quality', 'balanced', 'performance')][string]$Fsr4K,
     [switch]$FrameGen,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [string[]]$Shaders = @(),
+    [switch]$Record,
+    [switch]$NoWarm,
+    [switch]$WarmOnly
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -160,6 +169,11 @@ if ($FrameGen) {
     $settings.VICTORY_FIDELITYFX_FRAMEGEN = '1'; $settings.VICTORY_THIN = '0'
     if (-not $Fsr4K) { $settings.VICTORY_FSR_4K = 'quality' }
 }
+# The title creates some 84,000 pipelines as it loads; only a run that writes them down
+# (known-pipelines.bin in the cache folder; it holds the title's own code and stays there) lets
+# the warm-up make them before a later start. What writing them costs a run is not measured:
+# it is one run's work, not every run's.
+if ($Record) { $settings.VICTORY_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
@@ -179,4 +193,38 @@ if ($discarded) {
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
-try { & $victory run $Exe --execute --console $console } finally { Pop-Location }
+try {
+    # The warm-up. Without it a start after a new build translates each shader when the title
+    # first asks for it and compiles each pipeline when a draw first wants it: a long load and
+    # hitches for the first sessions. Two steps, both with this run's settings (some decide the
+    # form of a translation), both safe to stop with Ctrl+C (they go on where they were):
+    # 1. Every shader into the cache. Done once for this executable, these settings and this
+    #    cache folder (a line in play-warmed.txt beside the executable says so).
+    # 2. The host pipelines of those earlier runs drew with, in processes of their own, so that
+    #    the driver's cache has them. Only what is not made yet for this translator and driver.
+    #    It knows the pipelines of runs started with -Record; with none on record it makes none,
+    #    and the title compiles them as it goes, as before.
+    if (-not $NoWarm) {
+        $made = Get-Item $victory
+        $said = "$($made.LastWriteTimeUtc.Ticks) $($made.Length) $env:VICTORY_CONFIG $env:VICTORY_GAME_DIR $env:VICTORY_CACHE_DIR " +
+            (($settings.Keys | Sort-Object | ForEach-Object { "$_=$($settings[$_])" }) -join ';') + " $($Shaders -join ';')"
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $stamp = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($said)) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
+        $stamps = Join-Path (Split-Path $victory) 'play-warmed.txt'
+        if (-not (Test-Path $stamps) -or $stamp -notin @(Get-Content $stamps)) {
+            Write-Host "Warm-up: every shader is translated before the start (once for this build and these settings; it can take minutes. -NoWarm starts at once)."
+            # (Unless -Shaders names them: the files beside the executable whose name begins
+            # with "shaders"; with none such, every file of that folder under 2 GiB is read.)
+            $beside = @(Get-ChildItem (Split-Path $Exe) -File -Filter 'shaders*' | ForEach-Object FullName)
+            [string[]]$archives = if ($Shaders) { $Shaders | ForEach-Object { (Resolve-Path $_).Path } } elseif ($beside) { $beside } else { Split-Path $Exe }
+            & $victory shaders $archives
+            if ($LASTEXITCODE -eq 0) { Add-Content $stamps $stamp }
+            else { Write-Host "Warm-up: the translation ended early (exit code $LASTEXITCODE); the title translates what is missing as it goes." }
+        }
+        $warm = @(& $victory warm --used | ForEach-Object { Write-Host $_; $_ })
+        if ($warm -match '^0 pipelines known') {
+            Write-Host "Warm-up: no pipelines are on record, so none can be made ahead. One run with -Record writes them down; the starts after it make them here."
+        }
+    }
+    if (-not $WarmOnly) { & $victory run $Exe --execute --console $console }
+} finally { Pop-Location }

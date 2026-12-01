@@ -611,7 +611,25 @@ name, PCI vendor and device IDs, and dedicated VRAM. Set
 name to select it explicitly. With the launcher, pass
 `-More @{VICTORY_D3D12_ADAPTER='NVIDIA'}`.
 
-Before the first run, ahead of time (both can be stopped and go on later):
+**The warm-up before the start (2026-11-30).** `scripts\play.ps1` now does
+both of the following itself before the title starts, with the run's own
+settings: every shader of the archives beside your executable translated
+(once for a build and its settings; 25,700 shaders, minutes when none is in
+the cache, seconds when they are), then the pipelines on record made in
+processes of their own. Later starts skip the first step and spend under a
+second on the second. `-NoWarm` starts at once as before, `-WarmOnly` warms
+up and does not start, `-Shaders <files>` names the archives.
+**Pipelines can only be made ahead once a run has written them down:** start
+one run with `-Record` (it sets `VICTORY_PIPELINE_BOOK=1`; what that costs the
+run is not measured here, and the record holds the title's own code, so it
+stays in your cache folder). On the PC this fork is measured on, the start
+after such a run made 4,419 pipelines in 22 s before the title's first line
+(of 83,560 on record: those earlier runs drew with), and the load after it
+was smoother. Without a record the title compiles its
+pipelines as it loads and draws, as before, and the first sessions with a new
+build or driver hitch until the driver's cache has them.
+
+By hand (both can be stopped and go on later):
 
 ```powershell
 target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
