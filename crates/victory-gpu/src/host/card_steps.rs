@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+mod late;
 mod levels;
 
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
@@ -620,6 +621,10 @@ fn record(
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    /// What the fills read, read back ([`late`]), and its bytes: made when
+    /// first needed, as large as the most read so far (a few KB to tens of
+    /// KB a submission, not the 4 MiB of `between`).
+    back: Option<(ID3D12Resource, u64)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -641,6 +646,24 @@ pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    /// The fills' places, lengths and places in the read-back ([`late`]).
+    sent: Vec<(usize, usize, u64)>,
+    /// The fills of the submission done on the CPU: upload memory, place,
+    /// length ([`late`]).
+    cpu: Vec<(usize, usize, usize)>,
+}
+
+/// Why a submission is refused for [`late`].
+const WRITTEN_LATE: &str = "a fill reads a place the title was found writing after sending";
+
+/// Whether a fill of `does`, taken or not, reads a place [`late`] learned:
+/// one done on the CPU is done now too, not after the wait.
+fn written_late(does: &[Does]) -> bool {
+    late::learning()
+        && late::written_any(does.iter().filter_map(|d| match *d {
+            Does::Fill { src, len, .. } => Some((src, src + len)),
+            _ => None,
+        }))
 }
 
 impl Taken {
@@ -664,6 +687,12 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
+        // Before the title is told: what its CPU wrote since was written
+        // before the card was to read it ([`late`]).
+        if let Some((back, _)) = &self.own.back {
+            late::landed(&self.sent, back);
+        }
+        late::landed_cpu(&self.cpu);
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
@@ -736,6 +765,15 @@ impl Host {
         let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
+        }
+        // A fill of a place the title writes after sending: the old wait
+        // ([`late`]; only ever a refusal).
+        if written_late(&does) {
+            if late::used() {
+                late::COUNTS[late::REFUSED].fetch_add(1, Ordering::Relaxed);
+                return Err(WRITTEN_LATE);
+            }
+            late::COUNTS[late::WOULD_REFUSE].fetch_add(1, Ordering::Relaxed);
         }
         // What is left to the CPU reads what a copy at its place puts into
         // title memory only when it lands ([`place::steps_wait`]).
@@ -834,7 +872,7 @@ impl Host {
         spent.next("steps on the card: the list");
         #[cfg(feature = "diagnostics")]
         super::prepsplit::card(super::prepsplit::C_LIST);
-        let Some(own) = self.own_list() else {
+        let Some(mut own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -883,6 +921,7 @@ impl Host {
             }
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
+        let sent = if late::learning() { self.read_back(&mut own, &ops, end) } else { Vec::new() };
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
@@ -908,11 +947,44 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        let steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
+            chosen.iter().map(|&(i, _)| steps[i]).collect();
+        let cpu = if late::learning() { cpu_fills(runs, &steps) } else { Vec::new() };
         Ok(Some(Taken {
             own,
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            steps,
             copied,
+            sent,
+            cpu,
         }))
+    }
+
+    /// [`late`]: the bytes the fills of `ops` read (in the buffer between,
+    /// `end` bytes of it) copied into a read-back by `own`'s list (open,
+    /// every level recorded); each place once, and where its bytes are.
+    fn read_back(&self, own: &mut Own, ops: &[Op], end: u64) -> Vec<(usize, usize, u64)> {
+        let mut sent: Vec<(usize, usize, u64)> = Vec::new();
+        let mut seen: HashMap<(usize, usize), ()> = HashMap::default();
+        for op in ops.iter().filter(|op| !matches!(op.to, To::Copy(..))) {
+            if seen.insert((op.from.1, op.len), ()).is_none() {
+                sent.push((op.from.1, op.len, op.at));
+            }
+        }
+        if sent.is_empty() || end == 0 {
+            return Vec::new();
+        }
+        if own.back.as_ref().is_none_or(|(_, size)| *size < end) {
+            let size = end.next_power_of_two().clamp(64 << 10, BETWEEN);
+            own.back = self.read_back_buffer(size).map(|b| (b, size));
+        }
+        let Some((back, _)) = &own.back else {
+            return Vec::new();
+        };
+        // (After the last level the buffer between is readable as constants
+        // and as a copy's source; the read-back stays a copy's destination.)
+        // SAFETY: an open list; both buffers live, `end` bytes in each.
+        unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) };
+        sent
     }
 
     /// A list of ours open for recording, and its buffer.
@@ -925,8 +997,29 @@ impl Host {
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        Some(Own { list, between, back: None })
     }
+}
+
+/// [`late`]: the fills of `runs` that `steps` (taken) leaves to the CPU,
+/// done when the submission is prepared, now, into upload memory that holds
+/// them until its lists are reset: upload memory, place, length.
+fn cpu_fills(
+    runs: &[&HostList],
+    steps: &std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+) -> Vec<(usize, usize, usize)> {
+    let mut cpu = Vec::new();
+    for list in runs {
+        let at = std::ptr::from_ref::<HostList>(list) as usize;
+        for (i, step) in list.deferred().copies.iter().enumerate() {
+            if let &Step::Fill(dst, src, len, _) = step
+                && !steps.contains(&(at, i))
+            {
+                cpu.push((dst, src, len));
+            }
+        }
+    }
+    cpu
 }
 
 /// Why [`Host::card_steps`] refuses for [`place::steps_wait`].
@@ -993,12 +1086,13 @@ pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited{}",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        late::text(frames),
     );
     let [left, readers] = [0, 1].map(|i| LEFT_BEHIND[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
@@ -1061,6 +1155,86 @@ mod tests {
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
         plan(does, 2, true, &mut None).unwrap()
+    }
+
+    /// Pages of memory of our own, page-aligned, as title memory: never
+    /// given back, so that no other test's memory is at a page one of these
+    /// learned (the learned pages are for good, and tests run side by side).
+    fn title_pages(pages: usize) -> usize {
+        let memory: &'static mut [u8] = Box::leak(vec![0u8; (pages + 1) * 4096].into_boxed_slice());
+        (memory.as_ptr() as usize).next_multiple_of(4096)
+    }
+
+    /// A place written between sending and landing is learned, page by page;
+    /// one left alone is not.
+    #[test]
+    fn places_written_after_sending_are_learned() {
+        let page = title_pages(4);
+        let (kept, changed) = (page, page + 4096 + 64);
+        // What the card read: the bytes as they were, at 0 and 256 of the
+        // buffer between.
+        let sent = [(kept, 32, 0), (changed, 240, 256)];
+        let card = vec![0u8; 512];
+        // SAFETY: inside the pages.
+        unsafe { *(changed as *mut u8).add(88) = 1 };
+        assert!(!late::written(kept, kept + 32) && !late::written(changed, changed + 240));
+        late::compare(&sent, &card);
+        assert!(!late::written(kept, kept + 32));
+        assert!(late::written(changed, changed + 240));
+        // The whole page: another constant buffer in it waits too.
+        assert!(late::written(page + 4096, page + 4096 + 16));
+    }
+
+    /// A fill the CPU did into upload memory, whose place the title wrote
+    /// again before landing, is learned; one that still matches is not.
+    #[test]
+    fn fills_done_on_the_cpu_are_learned_too() {
+        let page = title_pages(4);
+        let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
+        // The upload memory each was filled into: the bytes as they were.
+        let upload = vec![0u8; 1024];
+        let up = upload.as_ptr() as usize;
+        let cpu = [(up, kept, 32), (up + 512, changed, 0x220)];
+        // SAFETY: inside the pages.
+        unsafe { *(changed as *mut u8).add(0x100) = 7 };
+        late::landed_cpu(&cpu);
+        assert!(!late::written(kept, kept + 32));
+        assert!(late::written(changed, changed + 0x220));
+        drop(upload);
+    }
+
+    /// A learned place stays learned: later landings that find the bytes
+    /// unchanged, at that place and around it, do not take it back, so what
+    /// was learned can only keep a submission on the old wait. And the check
+    /// of a submission looks at its fills only.
+    #[test]
+    fn a_learned_place_stays_learned() {
+        let page = title_pages(2);
+        let place = page + 0x200;
+        // SAFETY: inside the pages.
+        unsafe { *(place as *mut u8) = 9 };
+        late::compare(&[(place, 64, 0)], &[0u8; 64]);
+        assert!(late::written(place, place + 64));
+        // Unchanged now, many times over, on the card and on the CPU.
+        let same = [9u8; 64];
+        for _ in 0..8 {
+            late::compare(&[(place, 1, 0)], &same);
+            late::landed_cpu(&[(same.as_ptr() as usize, place, 1)]);
+        }
+        assert!(late::written(place, place + 64));
+        assert!(late::written(page, page + 1));
+        // A submission's fills, taken or not, are what is looked at; its
+        // copies of the same bytes are not fills.
+        let fills = |does: &[Does]| {
+            late::written_any(does.iter().filter_map(|d| match *d {
+                Does::Fill { src, len, .. } => Some((src, src + len)),
+                _ => None,
+            }))
+        };
+        assert!(fills(&[fill(place + 8, 16, false)]));
+        assert!(fills(&[copy(1000, 5000, 8, true), stuck(page + 4000, 8)]));
+        assert!(!fills(&[copy(1000, place, 64, true)]));
+        assert!(!fills(&[fill(page + 4096, 64, true)]));
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands

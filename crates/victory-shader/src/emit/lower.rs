@@ -10253,6 +10253,72 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Operand `k` of a 64-bit integer instruction as its low and high dwords
+    /// (i32), read as [`Self::src64`] reads it: register pairs, inline
+    /// constants and a signed instruction's literal sign-extended, other
+    /// literals and the null register zero-extended.
+    fn src64_dwords(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+            return Err("64-bit operand modifiers");
+        }
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let pair = |l: &mut Self, r: Reg, r1: Reg| -> Result<(V, V), Why> {
+            let lo = l.i32_of(inst.read(r).ok_or("an unread operand")?)?;
+            let hi = l.i32_of(inst.read(r1).ok_or("an unread operand")?)?;
+            Ok((lo, hi))
+        };
+        let sign = |x: u32| if (x as i32) < 0 { u32::MAX } else { 0 };
+        match op {
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
+            Operand::Scalar { code, .. } if code != NULL => {
+                pair(self, Reg::S(code), Reg::S(code + 1))
+            }
+            Operand::Const(k @ 128..=208) => {
+                let x = crate::resource::inline(k).ok_or("a special operand")?;
+                Ok((self.s.m.i32(x), self.s.m.i32(sign(x))))
+            }
+            Operand::Literal(x) if inst.name().ends_with("_i64") => {
+                Ok((self.s.m.i32(x), self.s.m.i32(sign(x))))
+            }
+            _ => {
+                let x = self.operand(inst, &op)?;
+                Ok((x, self.s.m.i32(0)))
+            }
+        }
+    }
+
+    /// An ordered 64-bit integer compare (`lt`, `le`, `gt`, `ge`) on the two
+    /// dwords instead of as one i64 (`VICTORY_CMP64_DWORDS=1`,
+    /// [`super::cmp64_dwords`]). AMD's D3D12 shader compiler has been seen to
+    /// order 64-bit integers as if their dwords were swapped when the two
+    /// operands share a register (an RX 9070 and gfx1036 alike), where WARP
+    /// compares them right. The high dwords decide, signed for i64; equal
+    /// ones leave it to the low dwords, unsigned. Needs no INT64.
+    fn compare64_dwords(&mut self, inst: &Inst, op: &str, signed: bool) -> Result<V, Why> {
+        let c = self.cur;
+        let (alo, ahi) = self.src64_dwords(inst, 0)?;
+        let (blo, bhi) = self.src64_dwords(inst, 1)?;
+        let (hi_p, lo_p) = match (op, signed) {
+            ("lt", true) => (pred::SLT, pred::IULT),
+            ("le", true) => (pred::SLT, pred::IULE),
+            ("gt", true) => (pred::SGT, pred::IUGT),
+            ("ge", true) => (pred::SGT, pred::IUGE),
+            ("lt", false) => (pred::IULT, pred::IULT),
+            ("le", false) => (pred::IULT, pred::IULE),
+            ("gt", false) => (pred::IUGT, pred::IUGT),
+            ("ge", false) => (pred::IUGT, pred::IUGE),
+            _ => return Err("a 64-bit compare"),
+        };
+        let hi = self.s.m.cmp(c, hi_p, ahi, bhi);
+        let hi_eq = self.s.m.cmp(c, pred::EQ, ahi, bhi);
+        let lo = self.s.m.cmp(c, lo_p, alo, blo);
+        let lo = self.s.m.bin(c, Bin::And, hi_eq, lo);
+        Ok(self.s.m.bin(c, Bin::Or, hi, lo))
+    }
+
     /// Reads an IEEE-754 binary64 operand as `(lo, hi)` 32-bit words, applying
     /// `abs` and `neg` input modifiers on operand `k`.
     fn f64_pair(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
@@ -11648,6 +11714,9 @@ impl<'a> Lower<'a> {
                     };
                     self.s.m.cmp(c, p, a, b)
                 }
+            }
+            "u64" | "i64" if matches!(op, "lt" | "le" | "gt" | "ge") && super::cmp64_dwords() => {
+                self.compare64_dwords(inst, op, ty == "i64")?
             }
             "u64" | "i64" => {
                 let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);

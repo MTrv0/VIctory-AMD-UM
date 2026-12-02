@@ -344,6 +344,105 @@ $runs = @(
        About = 'As "cbva", with our own patch of the six places and two entries beside the other fork''s: the last try at getting every constant buffer on 256 bytes. Every 20 s our layer turns binding in place on and off.'
        Do = 'As "cbva": stand where you load for the whole 15 minutes.'
        Look = 'As "cbv".' }
+    # ONE RUN for what was ported from the "VIctory Native" archive on 2026-11-30 (-Run native).
+    # Three flip every 20 s, all eight combinations in turn (each one's off is the plain off):
+    # descriptor writes in bursts, the pool of list upload buffers (48 MB in its on phases) and
+    # the look at unchanged ranges by 1 MiB blocks. Four hold for the whole run: nulls copied
+    # (the same bytes, made once), a write under a texture picked by index bringing its look
+    # forward, card steps learning the title's late writes, and the CHECK of memory the title
+    # made read-only to the GPU (it changes nothing: no warning means the skip is safe to try).
+    # Not in it: VICTORY_GPU_RO_SKIP (cannot be judged beside its check, and it takes fills out
+    # of the learning's reach) and VICTORY_CMP64_DWORDS (a new shader cache key: a long start).
+    @{ Name = 'native'; Minutes = 14; Extra = $true
+       More = @{ VICTORY_AB = '20,VICTORY_DESC_BATCH,VICTORY_UPLOAD_POOL_MB,VICTORY_NOTE_BLOCKS'
+                 VICTORY_DESC_NULLS = '1'; VICTORY_TITLE_WRITES_TELL = '1'
+                 VICTORY_CARD_STEPS_LEARN = '1'; VICTORY_GPU_RO_CHECK = '1' }
+       About = 'ONE RUN for seven things ported from another fork, none of which may change the picture. Every 20 s three of them turn on and off in all combinations: descriptors written to the card''s heap in bursts (148 ns a write measured on this card against 18-26 in bursts), list upload buffers taken from a 48 MB pool in place of made new (94 a second standing), unchanged ranges found by 1 MiB blocks (7,765 empty refreshes a frame). For the whole run: textures a shader picks by index looked at sooner after the title writes under them, card steps sent the safe way where the title rewrites constant buffers after sending, and a check that nothing writes memory the title made read-only to the GPU.'
+       Do = 'Stand still where you load for the first 7 minutes (no input: the eight phases are compared, and moving spoils it). Then 7 minutes among traffic: walk round vans and trucks near and far, and look at signs, posters and screens.'
+       Look = 'In some 20 s stretches and not others: wrong or missing textures, flicker, anything frozen, a hang. For the whole run: are vans'' and trucks'' bodies free of stretched triangles? Do signs and screens still show stale or trailing pictures? Is it slower than usual?' }
+    # RUN ON 2026-11-30 ("native"): VICTORY_CARD_STEPS_LEARN learned one page as the world loaded
+    # and from then on 2.4-2.9 submissions a frame waited for flights (6.8 ms a frame in the
+    # mean, 16 in the city, against 0.2 without it): the run was slower for it throughout. The
+    # user saw odd lighting at night. "native2" is the same without the learning, the texture
+    # look (0.00 looks brought forward: it did nothing) and the check (clean), at NIGHT, and with
+    # the nulls in the flip so that the lighting can be laid to a switch or to none of them.
+    @{ Name = 'native2'; Minutes = 10; Extra = $true
+       More = @{ VICTORY_AB = '20,VICTORY_DESC_BATCH,VICTORY_DESC_NULLS,VICTORY_NOTE_BLOCKS' }
+       About = 'The second run for what was ported from another fork: only three things, turning on and off every 20 s in all eight combinations (descriptor writes in bursts, null descriptors copied, unchanged ranges found by blocks). What made the first run slow is left out.'
+       Do = 'Go to where you saw the odd lighting, AT NIGHT, and stand still there for the whole 10 minutes, looking at it. Do not move: the phases are compared.'
+       Look = 'Does the odd lighting come and go in 20 s stretches (then say roughly when, by the clock), is it there all the time, or is it gone? What does it look like (flicker, wrong colour, squares, light through walls) and on what?' }
+    # WHY SOME FRAMES ARE LONG (-Run series; the user, 2026-11-30: steady AND faster, not a cap).
+    # The default settings and one diagnostic: every counter of the five-second lines read at each
+    # present, and every 240 frames a line of how the long frames lie among the others and what
+    # they have that the others do not ("frame series"). Nothing else is changed.
+    @{ Name = 'series'; Minutes = 6; Extra = $true
+       More = @{ VICTORY_FRAME_SERIES = '1' }
+       About = 'A measuring run on the default settings: for each frame, what our layer and the card did in it, so that the long frames can be laid to a cause. It changes nothing in the picture or the frame rate.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in a busy outdoor place for 3 minutes (no input at all). Then walk for 3 minutes.'
+       Look = 'Nothing to look for: play as usual. Say only if it felt as uneven as it normally does.' }
+    # RUN ON 2026-11-30 ("series"): in the world frames come long and short in strict turn (25 and
+    # 75 ms, 19 and 83; a frame's time with the next one's -0.65 to -0.85) while the title makes
+    # one every 50. The title may be ONE present ahead of our submitting thread
+    # (VICTORY_SUBMIT_FRAMES=1): it runs a frame ahead, stands 26 ms at its next present, and our
+    # thread then has that frame whole and shows it early, and has nothing of the next one.
+    # "ahead": that limit at 0 and at 1 in turns of 30 s, the recorder at 120 frames a line.
+    @{ Name = 'ahead'; Minutes = 6; Extra = $true
+       More = @{ VICTORY_AB = '30,VICTORY_SUBMIT_FRAMES'; VICTORY_FRAME_SERIES = '120' }
+       About = 'Why frames come long and short in turn: the game is allowed to get one whole frame ahead of our layer, and the two then take turns waiting for each other. Every 30 s this run turns that allowance off and on. Nothing in the picture changes.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in a busy outdoor place for the whole 6 minutes (no input: the 30 s stretches are compared).'
+       Look = 'Does it feel smoother in some 30 s stretches than in others? If you move the camera a little at the very end: is the motion evener in one kind of stretch?' }
+    # RUN ON 2026-11-30 ("ahead"): the limit at 0 did NOT even the frames (the user: "no more
+    # stable than before"): mean 45.7-49.1 ms against 47.0-52.3, p90 68-71 against 57-65; the
+    # title then stands 40-48 ms of every frame at its present. THE RECORDER PRINTED NOTHING in
+    # that run (a fault of mine: it was on only for the value 1). "ahead2": the same with the
+    # recorder mended and telling the title's own frame beginnings and present calls too, and
+    # with the learning of card steps in the turns: the user found the run with it the steadiest,
+    # and its per-frame picture is what a steady run looks like. Four combinations of 30 s.
+    @{ Name = 'ahead2'; Minutes = 6; Extra = $true
+       More = @{ VICTORY_AB = '30,VICTORY_SUBMIT_FRAMES,VICTORY_CARD_STEPS_LEARN'; VICTORY_FRAME_SERIES = '120' }
+       About = 'The measuring run for uneven frames again, this time with the per-frame record working. Every 30 s it changes two things in all four combinations: whether the game may get a frame ahead of our layer, and the setting that made an earlier run slower but steadier. Nothing in the picture changes.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street for the whole 6 minutes (no input).'
+       Look = 'Which 30 s stretches feel steady, if any? Note the clock time of one that does (the title bar or your watch): I match it to the log.' }
+    # RUN ON 2026-11-30 ("ahead2"; the user: "wow that was a lot more stable"): with the learning
+    # on, 0-2 long frames of 120 and no turns (p90 58-60 ms, mean 55.0-55.5); with it off 26-69
+    # long of 120 in turns (p90 67-70, mean 56-59), whatever the title's allowance. What the
+    # learning does to that end is make the submitting thread wait for landings about three times
+    # a frame. "even": that wait asked for by itself (VICTORY_FLIGHTS_AHEAD: at most 4 flights in
+    # the air when a submission is prepared), on and off in turns of 30 s; the learning is not in it.
+    @{ Name = 'even'; Minutes = 6; Extra = $true
+       More = @{ VICTORY_AB = '30,VICTORY_FLIGHTS_AHEAD'; VICTORY_FLIGHTS_AHEAD = '4'; VICTORY_FRAME_SERIES = '120' }
+       About = 'The steadiness of the last run, built on purpose: our layer stops itself from getting more than a few steps ahead of the card''s copy-backs. Every 30 s it is on, then off. Nothing in the picture changes.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street for 4 minutes, then walk and turn the camera for 2.'
+       Look = 'Is every second 30 s stretch as steady as the last run felt? If the game ever freezes for good, close it and tell me the time.' }
+    # RUN ON 2026-12-01 ("even"): the bound at 4 IS even (0-2 long frames of 120, no turns, p90
+    # 58-60 ms) and SLOWER: mean 53.4-54.8 ms at 7,000-7,200 draws against 44.3-46.5 without it
+    # (frames of 26-34 and 54-58 in strict turn). At 4 the submitting thread waits 2.3 times a
+    # frame, 10 ms, and the card is 52 % busy against 65. "even2": looser bounds, to find the
+    # loosest that is still even: none, 10, 16 and 24 flights (a frame is about 19), 30 s each.
+    @{ Name = 'even2'; Minutes = 8; Extra = $true
+       More = @{ VICTORY_AB = '30,VICTORY_FLIGHTS_AHEAD,VICTORY_FLIGHTS_AHEAD_MORE'; VICTORY_FRAME_SERIES = '120' }
+       About = 'The steady setting of the last run cost about 8 ms a frame. This run tries three looser versions of it against none, 30 s each, to find one that is steady without the cost. Nothing in the picture changes.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street for the whole 8 minutes.'
+       Look = 'Which 30 s stretches feel steady, and do any feel both steady and fast? Clock times help.' }
+    # RUN ON 2026-12-01 ("even2"; the user: "none felt stable"): bounds of 10, 16 and 24 flights do
+    # next to nothing (16 and 24 never act). Three agents then read the five runs and the code
+    # (target\agents-1201\pacing): neither frame of a pair ends on a wait; a frame that is all in
+    # the line is worked through in 30 ms, the next is worked at beside the translating threads for
+    # 60; the pair's work is that of two even frames. "floor": the short frame's SHOW is held to
+    # 95 % of the middle of the last eight (VICTORY_SHOW_FLOOR), on and off in turns of 30 s.
+    @{ Name = 'floor'; Minutes = 6; Extra = $true
+       More = @{ VICTORY_AB = '30,VICTORY_SHOW_FLOOR'; VICTORY_FRAME_SERIES = '120' }
+       About = 'The try at frames that are both steady and as fast as the average is now: every 30 s our layer holds each early frame back until the average time has passed, so that the next one is not late. No frame is dropped and the picture does not change; the early frames are shown a few ms later.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street for 4 minutes, then walk and turn the camera for 2.'
+       Look = 'Is every second 30 s stretch steady? Does it feel as fast as the uneven stretches, or slower? Any new delay between the stick and the picture?' }
+    # "floor2" (only if "floor" is steady, or to see more): the same with the title allowed TWO
+    # presents ahead of our thread in turns too (never run: its risk is unknown; four combinations).
+    @{ Name = 'floor2'; Minutes = 8; Extra = $true
+       More = @{ VICTORY_AB = '30,VICTORY_SHOW_FLOOR,VICTORY_SUBMIT_FRAMES'; VICTORY_SUBMIT_FRAMES = '2'
+                 VICTORY_SUBMIT_DEPTH = '128'; VICTORY_FRAME_SERIES = '120' }
+       About = 'As "floor", and in half the stretches the game may also get two frames ahead of our layer in place of one (never tried before): four combinations of 30 s.'
+       Do = 'As "floor", standing for the whole 8 minutes.'
+       Look = 'Which stretches are steady, which fast? Anything wrong in the picture or a freeze in some stretches only (then tell me the time).' }
     # ONE RUN for memory (-Run remem): three settings that were in the tree and never run, each
     # read on a memory line of its own (the windows, the staging of textures, "the rest"), so one
     # run says what each gave. No code is new in it. Compare with reall-warm.log.

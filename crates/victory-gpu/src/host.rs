@@ -267,8 +267,14 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         return Ok(());
     }
     let _wait = crate::list::thin::timed(crate::list::thin::Cost::Mapped);
+    // (Our memory was made before this ticket: `upload_pool`.)
+    let ticket = upload_pool::ticket();
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if upload_pool::covered(ticket) {
+        return Ok(());
+    }
+    let covers = upload_pool::covers();
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -321,6 +327,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             WaitForSingleObject(a.event, INFINITE);
         }
     }
+    upload_pool::waited(covers);
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
@@ -1184,8 +1191,27 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_D3D12_DRED=light` and `=faults` are read in every build; the
+    /// whole of it with marker texts (any other value) only in diagnostics
+    /// builds.
+    #[test]
+    fn device_removed_data_is_read_in_every_build() {
+        use std::ffi::OsStr;
+        assert!(super::dred_is(Some(OsStr::new("light")), "light"));
+        assert!(super::dred_is(Some(OsStr::new("faults")), "faults"));
+        assert!(!super::dred_is(Some(OsStr::new("light")), "faults"));
+        assert!(!super::dred_is(Some(OsStr::new("1")), "light"));
+        assert!(!super::dred_is(None, "light"));
+        // (Unset in tests: none of the three is on, in either build.)
+        if std::env::var_os("VICTORY_D3D12_DRED").is_none() {
+            assert!(!super::dred_any());
+        }
+        if !cfg!(feature = "diagnostics") {
+            assert!(!super::dred_on());
+        }
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
-    #[cfg(feature = "diagnostics")]
     #[test]
     fn a_list_is_found_by_the_number_in_its_name() {
         assert_eq!(super::list_number("victory host list 7"), Some(7));
@@ -1380,7 +1406,6 @@ pub(crate) struct HostList {
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
-    #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
@@ -1472,7 +1497,6 @@ fn lazy_prelude() -> bool {
 const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads (diagnostics).
-#[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
 type States = std::collections::HashMap<
@@ -1913,12 +1937,16 @@ pub(crate) fn dred_on() -> bool {
 /// Breadcrumbs and the faulting address, but no markers and no texts
 /// (`VICTORY_D3D12_DRED=light`): which list a removed device stopped in, at
 /// which of its commands, and the pipelines the list binds; formatting a text
-/// for every command is what makes the whole of it slow.
+/// for every command is what makes the whole of it slow. In every build (and
+/// `faults` too): a release run that loses the device says where.
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
-    })
+    *ON.get_or_init(|| dred_is(std::env::var_os("VICTORY_D3D12_DRED").as_deref(), "light"))
+}
+
+/// Whether `VICTORY_D3D12_DRED`'s value is `word`.
+fn dred_is(value: Option<&std::ffi::OsStr>, word: &str) -> bool {
+    value.is_some_and(|v| v == word)
 }
 
 /// Any of the three.
@@ -1931,15 +1959,12 @@ pub(crate) fn dred_any() -> bool {
 /// it costs next to nothing and can stay on while the title is played.
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| dred_is(std::env::var_os("VICTORY_D3D12_DRED").as_deref(), "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
 /// ends in, with their marker texts and the pipelines they bind: a report made
 /// on another thread than the one that submits has no lists of its own.
-#[cfg(feature = "diagnostics")]
 #[allow(clippy::type_complexity)]
 static LIST_NOTES: Mutex<
     std::collections::BTreeMap<
@@ -1954,7 +1979,6 @@ static LIST_NOTES: Mutex<
 
 /// The number in the name of a list of ours ("victory host list 7", which the
 /// debug layer ends with a note of its own in brackets).
-#[cfg(feature = "diagnostics")]
 fn list_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("victory host list ")?;
     let digits = rest.split(' ').next()?;
@@ -2533,6 +2557,21 @@ impl CardPlan {
             }
         }
     }
+
+    /// `VICTORY_GPU_RO_CHECK=1` ([`crate::gpu_ro::check`]): each compared
+    /// piece changed on the card is looked at against GPU-read-only memory.
+    fn check_gpu_ro(&self, differs: &[u32]) {
+        if !crate::gpu_ro::check() {
+            return;
+        }
+        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
+            let base = r.shadow.span().0;
+            for p in (0..r.span.pieces).filter(|&p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d))) {
+                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                crate::gpu_ro::check_piece(base + lo as u64, (hi - lo) as u64, r.declared);
+            }
+        }
+    }
 }
 
 /// What a submission does for copies in the card's memory.
@@ -2595,6 +2634,8 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
+    /// Upload buffers of [`upload_pool`], given back to it when this goes.
+    pooled: Vec<upload_pool::Held>,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
@@ -2668,6 +2709,9 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        if !self.pooled.is_empty() {
+            upload_pool::give_back(self);
+        }
     }
 }
 
@@ -3042,6 +3086,54 @@ mod relay_tests {
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
     }
+}
+
+/// How many flights may be in the air, or being landed, when a submission
+/// sent ahead is prepared (`VICTORY_FLIGHTS_AHEAD=<n>`; unset: any number, as
+/// before; in turns with `VICTORY_AB=<s>,VICTORY_FLIGHTS_AHEAD`, the number
+/// then being the variable's, or 4).
+///
+/// Why: left alone, the submitting thread runs a frame ahead of the thread
+/// that lands what shaders wrote, and every second frame pays for it: frames
+/// of 25 and 75 ms in turn where the title makes one every 50 (the frame
+/// series of 2026-11-30). Whenever something made it wait for landings a few
+/// times in every frame, the frames came evenly and no slower in the mean.
+/// This is that wait, asked for: at each submission, until at most so many
+/// flights are left.
+fn flights_ahead() -> Option<usize> {
+    static ASKED: OnceLock<Option<usize>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_FLIGHTS_AHEAD").ok().and_then(|v| v.trim().parse().ok()));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FLIGHTS_AHEAD") {
+        // (With `VICTORY_FLIGHTS_AHEAD_MORE` in the turns too, three numbers
+        // and none are compared in one run: `VICTORY_FLIGHTS_AHEAD_STEPS`,
+        // "10,16,24" unless given, for this one alone, the other alone, both.)
+        if let Some(more) = crate::ab::pick("VICTORY_FLIGHTS_AHEAD_MORE") {
+            static STEPS: OnceLock<[usize; 3]> = OnceLock::new();
+            let steps = STEPS.get_or_init(|| flight_steps(std::env::var("VICTORY_FLIGHTS_AHEAD_STEPS").ok().as_deref()));
+            return match (on, more) {
+                (false, false) => None,
+                (true, false) => Some(steps[0]),
+                (false, true) => Some(steps[1]),
+                (true, true) => Some(steps[2]),
+            };
+        }
+        return on.then_some(asked.unwrap_or(4));
+    }
+    asked
+}
+
+/// `VICTORY_FLIGHTS_AHEAD_STEPS`: three numbers, "10,16,24" for anything else.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn flight_steps(text: Option<&str>) -> [usize; 3] {
+    let given: Vec<usize> = text.unwrap_or("").split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    <[usize; 3]>::try_from(given).unwrap_or([10, 16, 24])
+}
+
+/// The flights of `line` not landed yet: those in the air, and one more
+/// while a landing is under way.
+fn flights_in_the_air(line: &Line) -> usize {
+    line.line.iter().filter(|l| matches!(l, Late::Run(_))).count() + usize::from(line.settling)
 }
 
 /// The most host lists in the air before the flights are settled
@@ -4282,7 +4374,20 @@ pub(crate) mod prepsplit;
 pub(crate) mod rec;
 mod send;
 mod send_stage;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod series;
+
+/// One of the title's moments for the frame series (`series::mark`): 0 a
+/// frame's beginning, 1 a present call.
+#[inline]
+pub(crate) fn series_mark(which: usize) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    series::mark(which);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = which;
+}
 mod upq;
+mod upload_pool;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -4684,21 +4789,24 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
-            #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
-            #[cfg(feature = "diagnostics")]
             if dred_on() || dred_light() {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
                 name(&list, || format!("victory host list {number}"));
                 let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                 if number.is_multiple_of(256) {
-                    all.retain(|_, l| l.0.strong_count() > 0);
+                    all.retain(|_, l| l.1.strong_count() > 0);
                 }
+                // (Release builds keep no marker texts: `dred_light` has none.)
+                #[cfg(feature = "diagnostics")]
+                let noted = std::sync::Arc::downgrade(&notes);
+                #[cfg(not(feature = "diagnostics"))]
+                let noted = std::sync::Weak::new();
                 all.insert(
                     number,
                     (
-                        std::sync::Arc::downgrade(&notes),
+                        noted,
                         std::sync::Arc::downgrade(&pipelines),
                         std::sync::Arc::downgrade(&indirects),
                     ),
@@ -4714,7 +4822,6 @@ impl Host {
                 twins: Mutex::default(),
                 prelude,
                 pipelines,
-                #[cfg(feature = "diagnostics")]
                 indirects,
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
@@ -5271,6 +5378,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.check_gpu_ro(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -5673,6 +5781,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.check_gpu_ro(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -6217,6 +6326,11 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+        }
+        // `VICTORY_FLIGHTS_AHEAD`: no further ahead of the landings than that
+        // many flights (counted as waiting for flights, like the wait above).
+        if late && relay() && let Some(most) = flights_ahead() {
+            relay_wait(WHY_MOST, |line| flights_in_the_air(line) <= most);
         }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
@@ -6846,19 +6960,14 @@ impl Host {
                     .unwrap_or_default();
                     text.push_str(&format!(" of \"{named}\""));
                     // Not one of the caller's: by the name.
-                    #[cfg(feature = "diagnostics")]
                     let by_name = list_number(&named).and_then(|n| {
                         let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                         all.get(&n).map(|(notes, pipelines, _)| (notes.upgrade(), pipelines.upgrade()))
                     });
-                    #[cfg(feature = "diagnostics")]
                     let indirects = run.map(|r| r.indirects.clone()).or_else(|| {
                         let n = list_number(&named)?;
                         LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&n)?.2.upgrade()
                     });
-                    #[cfg(not(feature = "diagnostics"))]
-                    #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
                     #[cfg(feature = "diagnostics")]
                     let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
                     let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
@@ -6884,7 +6993,6 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     }
-                    #[cfg(feature = "diagnostics")]
                     if let Some(indirects) = indirects {
                         text.push_str(&indirects_around(history, done as usize, &indirects));
                     }
@@ -7236,8 +7344,10 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        #[cfg(feature = "diagnostics")]
-        self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (Noted only with device-removed data: `ran_indirect`.)
+        if dred_on() || dred_light() {
+            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
@@ -7812,8 +7922,7 @@ impl HostList {
     }
 
     /// Notes an indirect execution, while device-removed data is kept
-    /// ([`indirects`]).
-    #[cfg(feature = "diagnostics")]
+    /// ([`indirects`]; in every build).
     pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
         if dred_on() || dred_light() {
             self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
@@ -8006,8 +8115,11 @@ impl HostList {
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// One buffer per copy, unless [`upload_pool`] keeps them.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if upload_pool::on() {
+            return upload_pool::upload(self, host, size);
+        }
         // With [`card_steps`] the card may be the one that fills it.
         let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
@@ -10729,6 +10841,8 @@ impl Meter {
         }
         let now = std::time::Instant::now();
         self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        series::presented((now - self.last).as_secs_f32() * 1000.0);
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -10782,6 +10896,7 @@ impl Meter {
             card_clock_line(frames, ms);
             upq::line(frames);
             rec::line(frames);
+            upload_pool::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             crate::shadow::back_line(frames);
@@ -10950,11 +11065,12 @@ impl Meter {
                     let [kept, dropped, slots, uploaded] =
                         [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
                     tracing::info!(
-                        "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
+                        "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all){}",
                         bytes >> 20,
                         if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
                         if mode & 4 != 0 { "told as well" } else { "counted only" },
-                        if mode & 2 != 0 { "made due again" } else { "left as they were" }
+                        if mode & 2 != 0 { "made due again" } else { "left as they were" },
+                        crate::descriptor::host::told::text()
                     );
                 }
                 #[cfg(feature = "diagnostics")]
@@ -11898,8 +12014,7 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// device-removed data on).
 /// For a list that stopped at command `done`: what the indirect executions
 /// there ran, from the one before it to the next barrier (four at most), and
-/// what the heap slots their user data names hold now.
-#[cfg(feature = "diagnostics")]
+/// what the heap slots their user data names hold now (diagnostics builds).
 fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
     let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
     let all = all.lock().unwrap_or_else(|e| e.into_inner());
@@ -11920,6 +12035,9 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
             continue;
         };
         text.push_str(&format!("; command {at} ran {what}"));
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = words;
+        #[cfg(feature = "diagnostics")]
         for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
             text.push_str(&format!(", word {word} slot {slot}: {what}"));
         }

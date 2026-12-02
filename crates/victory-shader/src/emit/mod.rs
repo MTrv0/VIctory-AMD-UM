@@ -424,6 +424,29 @@ pub fn quad_guard() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`cmp64_dwords`] for the tests of one thread.
+    pub(super) static CMP64_DWORDS_FOR_TESTS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether ordered 64-bit integer compares (`v_cmp[x]_{lt,le,gt,ge}_{i,u}64`)
+/// are lowered as compares of their two dwords instead of one i64 compare
+/// (`lower.rs` `compare64_dwords`; `VICTORY_CMP64_DWORDS=1`, off by default):
+/// AMD's D3D12 shader compiler has been seen to order the dwords wrongly when
+/// the two operands share a register. Part of the translation: the shader
+/// cache keys on it while it is on, so the translations cached without it
+/// keep their key.
+pub fn cmp64_dwords() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CMP64_DWORDS_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CMP64_DWORDS").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

@@ -2916,6 +2916,79 @@ fn cases() -> Vec<Case> {
         }));
     }
 
+    // Ordered 64-bit compares whose operands share a dword: the same low
+    // dword, the same high one, one's high the other's low (in two registers,
+    // and in one register as `v[1:2]` against `v[2:3]` either way round).
+    // AMD's D3D12 compiler has been seen to order the dwords of an i64
+    // compare wrongly when the operands share a register; each case runs as
+    // the default lowering gives it (one i64 compare) and, labelled
+    // "dwords", with `VICTORY_CMP64_DWORDS=1` (`run` sets it by the label).
+    for (name, f) in [
+        ("v_cmp_lt_u64", (|a: u64, b: u64| a < b) as fn(u64, u64) -> bool),
+        ("v_cmp_le_u64", |a, b| a <= b),
+        ("v_cmp_gt_u64", |a, b| a > b),
+        ("v_cmp_ge_u64", |a, b| a >= b),
+        ("v_cmp_lt_i64", |a, b| (a as i64) < (b as i64)),
+        ("v_cmp_le_i64", |a, b| (a as i64) <= (b as i64)),
+        ("v_cmp_gt_i64", |a, b| (a as i64) > (b as i64)),
+        ("v_cmp_ge_i64", |a, b| (a as i64) >= (b as i64)),
+    ] {
+        // (what is shared, the second operand's first register, the
+        // operands' order, how src1's dwords are made from the lane's)
+        type Shape = (&'static str, u8, bool, fn(&mut [u32; 4], usize));
+        let shapes: [Shape; 5] = [
+            ("same low", 3, false, |x, i| {
+                x[2] = x[0];
+                x[3] = INTS[(i * 11) % INTS.len()];
+            }),
+            ("same high", 3, false, |x, _| x[3] = x[1]),
+            ("cross values", 3, false, |x, i| {
+                x[2] = x[1];
+                x[3] = INTS[(i * 11) % INTS.len()];
+            }),
+            ("v[1:2] v[2:3]", 2, false, |_, _| {}),
+            ("v[2:3] v[1:2]", 2, true, |_, _| {}),
+        ];
+        for (shape, second, swapped, make) in shapes {
+            let mut inputs = pairs(INTS);
+            for (i, x) in inputs.iter_mut().enumerate() {
+                make(x, i);
+            }
+            let src = if swapped { [v(2), v(1)] } else { [v(1), v(second)] };
+            for dwords in [false, true] {
+                let mut body = e32(name, 0, &src, None);
+                body.extend(cnd());
+                let label = format!("{name} {shape}{}", if dwords { " dwords" } else { "" });
+                c.push(int_case(label, body, inputs.clone(), move |x| {
+                    let at = |r: u16| {
+                        let k = usize::from(r - v(1));
+                        u64::from(x[k]) | u64::from(x[k + 1]) << 32
+                    };
+                    u32::from(f(at(src[0]), at(src[1])))
+                }));
+            }
+        }
+        // The same compare on uniform values, `s[16:17]` against `s[17:18]`
+        // (read from v1-v3 by `v_readfirstlane_b32`, as `scalar_case` does).
+        // On an RX 9070 XT the default lowering passes all of these, per lane
+        // and uniform; it fails `valu_tests`'
+        // `v_cmp_u64_and_i64_order_by_the_high_dword` (operands from root
+        // constants, `v[1:2]` against `v[2:3]`): 324 of its 800 ordered
+        // cases there, none against `v[3:4]` and none on WARP.
+        for dwords in [false, true] {
+            let label = format!("{name} s[16:17] s[17:18]{}", if dwords { " dwords" } else { "" });
+            let mut case = scalar_case(label, Vec::new(), false, move |a, b, cc| {
+                u32::from(f(u64::from(a) | u64::from(b) << 32, u64::from(b) | u64::from(cc) << 32))
+            });
+            // (Its words end with v_mov_b32 v0, s20: the compare and a select
+            // of 1 or 0 by its mask take that move's place.)
+            assert_eq!(case.body.pop(), Some(0x7E00_0214));
+            case.body.extend(e64(name, 20, &[16, 17], none));
+            case.body.extend(e64("v_cndmask_b32", 0, &[K0, K1, 20], none));
+            c.push(case);
+        }
+    }
+
     // Integer v_cmpx (EXEC is the result) with a constant src0.
     for &(op, f) in icmp {
         let name: &'static str = Box::leak(format!("v_cmpx_{op}").into_boxed_str());
@@ -3455,12 +3528,14 @@ fn run(cases: Vec<Case>) -> Vec<String> {
             );
             lower::TEST_RDNA.set(Some(rdna));
             lower::TEST_F16_NEAREST.set(Some(nearest));
+            super::CMP64_DWORDS_FOR_TESTS.set(Some(case.label.ends_with(" dwords")));
             let built = super::intersect_tests::build_compute_shader(&native(
                 &program(&case.body, masked),
                 case.group,
             ));
             lower::TEST_RDNA.set(None);
             lower::TEST_F16_NEAREST.set(None);
+            super::CMP64_DWORDS_FOR_TESTS.set(None);
             let shader = match built {
                 Ok((s, _)) => s,
                 Err(e) => {

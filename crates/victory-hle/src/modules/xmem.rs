@@ -119,7 +119,13 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its GPU
+            // protection is noted all the same: the parts of one placed
+            // buffer may differ (a constant ring read-only to the GPU, pools
+            // it writes).
+            if !base.is_null() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -227,8 +233,92 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    if !at.is_null() {
+        // A new reservation: nothing noted of what was at its address before
+        // holds.
+        if constrained {
+            victory_gpu::title_memory_gpu_writable(at as usize, size);
+        }
+        note_gpu_protection(at as usize, size, asked);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// The console's GPU page protections (`PAGE_GRAPHICS_*`) in a `protect`:
+/// read-only ones (`READONLY` 0x1000, `EXECUTE` 0x4000, `EXECUTE_READ`
+/// 0x8000) and writable ones (`READWRITE` 0x2000, `EXECUTE_READWRITE`
+/// 0x10000). (`PAGE_GRAPHICS_NOACCESS`, 0x800, is neither: titles ask for it
+/// on empty placeholders before they replace parts of them.)
+const GPU_READ_ONLY: u32 = 0x1000 | 0x4000 | 0x8000;
+const GPU_WRITABLE: u32 = 0x2000 | 0x1_0000;
+
+/// Tells the GPU side whether `[at, at + size)` is read-only or writable to
+/// the GPU by the protection `asked` (`victory_gpu`'s `VICTORY_GPU_RO_SKIP`):
+/// read-only only with no writable bit.
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    match gpu_read_only(asked) {
+        Some(true) => victory_gpu::title_memory_gpu_readonly(at, size),
+        Some(false) => victory_gpu::title_memory_gpu_writable(at, size),
+        None => {}
+    }
+}
+
+/// Whether `protect` makes memory read-only to the GPU (`Some(true)`),
+/// writable by it (`Some(false)`), or says neither.
+fn gpu_read_only(protect: u32) -> Option<bool> {
+    if protect & GPU_WRITABLE != 0 {
+        Some(false)
+    } else if protect & GPU_READ_ONLY != 0 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Whether the title's protection changes are looked at for the GPU side
+/// (`VICTORY_GPU_RO_SKIP` or `VICTORY_GPU_RO_CHECK` asked for, or named by
+/// `VICTORY_AB`): only then is its `VirtualProtect` taken over.
+pub(crate) fn gpu_ro_watched() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        set("VICTORY_GPU_RO_SKIP")
+            || set("VICTORY_GPU_RO_CHECK")
+            || std::env::var("VICTORY_AB").is_ok_and(|ab| ab.split(',').any(|s| s.trim() == "VICTORY_GPU_RO_SKIP"))
+    });
+    *ON
+}
+
+/// The title's own `VirtualProtect` while [`gpu_ro_watched`]: as the host's,
+/// and memory given any protection but a read-only GPU one leaves the
+/// GPU-read-only set at once, whether or not the host took the call (the
+/// console would have). Nothing is made read-only here: only
+/// `XMemVirtualAlloc` notes that.
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    if gpu_read_only(protect) != Some(true) {
+        victory_gpu::title_memory_gpu_writable(address as usize, size);
+    }
+    // What `VICTORY_LAZY_COMMIT`'s own wrapper would do, which this one
+    // stands in front of.
+    if lazy::on() {
+        commit_range(address as usize, size);
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualProtect(address, size, protect, old) }
+}
+
+/// [`title_virtual_protect`], ahead of every other module that serves the
+/// name (`modules::all`).
+pub(crate) fn gpu_ro_module() -> HleModule {
+    HleModule {
+        name: "xmem-gpu-ro",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        exports: vec![crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize }],
+    }
 }
 
 /// The base of the allocation `at` lies in (`at` if the host cannot say).
@@ -2712,6 +2802,21 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// The ring's `PAGE_GRAPHICS_EXECUTE_READ` is read-only to the GPU; any
+    /// writable bit beside a read-only one makes it writable; `NOACCESS` and
+    /// plain host protections say nothing.
+    #[test]
+    fn gpu_protections_are_read() {
+        assert_eq!(gpu_read_only(0x8000 | 0x04), Some(true));
+        assert_eq!(gpu_read_only(0x1000), Some(true));
+        assert_eq!(gpu_read_only(0x4000), Some(true));
+        assert_eq!(gpu_read_only(0x2000 | 0x04), Some(false));
+        assert_eq!(gpu_read_only(0x1_0000 | 0x8000), Some(false));
+        assert_eq!(gpu_read_only(0x1000 | 0x2000), Some(false));
+        assert_eq!(gpu_read_only(0x800 | 0x01), None);
+        assert_eq!(gpu_read_only(0x04), None);
     }
 
     #[test]

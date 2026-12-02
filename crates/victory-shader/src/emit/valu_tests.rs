@@ -1606,6 +1606,103 @@ fn signed_64_bit_operands_sign_extend_their_literal() {
     check("s_ashr_i64", &ashr, &[([0; 4], u32::MAX)]);
 }
 
+/// With `VICTORY_CMP64_DWORDS=1` 64-bit integer compares order by the high
+/// dword (signed for i64), then by the low one. AMD's D3D12 compiler has
+/// been seen to run an ordered i64 `icmp` as if the dwords were swapped when
+/// the operands share a register, so the lowering compares the dwords; the
+/// values are picked so that the two orders disagree, and each compare runs
+/// on `v[1:2]` against `v[3:4]` and against the overlapping `v[2:3]`.
+#[test]
+fn v_cmp_u64_and_i64_order_by_the_high_dword() {
+    type Order = fn(u64, u64) -> bool;
+    let ops: [(u16, &str, Order); 12] = [
+        (0x0a1, "v_cmp_lt_i64", |a, b| (a as i64) < (b as i64)),
+        (0x0a2, "v_cmp_eq_i64", |a, b| a == b),
+        (0x0a3, "v_cmp_le_i64", |a, b| (a as i64) <= (b as i64)),
+        (0x0a4, "v_cmp_gt_i64", |a, b| (a as i64) > (b as i64)),
+        (0x0a5, "v_cmp_ne_i64", |a, b| a != b),
+        (0x0a6, "v_cmp_ge_i64", |a, b| (a as i64) >= (b as i64)),
+        (0x0e1, "v_cmp_lt_u64", |a, b| a < b),
+        (0x0e2, "v_cmp_eq_u64", |a, b| a == b),
+        (0x0e3, "v_cmp_le_u64", |a, b| a <= b),
+        (0x0e4, "v_cmp_gt_u64", |a, b| a > b),
+        (0x0e5, "v_cmp_ne_u64", |a, b| a != b),
+        (0x0e6, "v_cmp_ge_u64", |a, b| a >= b),
+    ];
+    let values: [u64; 10] = [
+        0,
+        1,
+        0xFFFF_FFFF,
+        0x1_0000_0000,
+        0x1_FFFF_FFFF,
+        0x0000_0040_C010_FBFF,
+        0x0001_8000_0000_0040,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0x8000_0000_0000_0001,
+        0xFFFF_FFFF_0000_0000,
+    ];
+    let inputs: Vec<[u32; 4]> = values
+        .iter()
+        .flat_map(|&a| values.iter().map(move |&b| (a, b)))
+        .map(|(a, b)| [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32])
+        .collect();
+    let dwords = |body: &[u32]| {
+        super::CMP64_DWORDS_FOR_TESTS.with(|g| g.set(Some(true)));
+        let shader = build_valu_cs(body);
+        super::CMP64_DWORDS_FOR_TESTS.with(|g| g.set(None));
+        shader
+    };
+    for (op, name, order) in ops {
+        // op s20, v[1:2], v[3:4] and, sharing v2, op s20, v[1:2], v[2:3];
+        // v_cndmask_b32_e64 v0, 0, 1, s20
+        for second in [3, 2] {
+            let mut body = vop3(op, 20, vgpr(1), vgpr(second), 0x80).to_vec();
+            body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
+            let shader = dwords(&body);
+            let at = usize::from(second) - 1;
+            run_cases(&shader, &inputs, |backend, _, inp, got| {
+                let a = u64::from(inp[0]) | u64::from(inp[1]) << 32;
+                let b = u64::from(inp[at]) | u64::from(inp[at + 1]) << 32;
+                let want = u32::from(order(a, b));
+                assert_eq!(got, want, "{backend}: {name}({a:#018x}, {b:#018x})");
+            });
+        }
+    }
+    // A signed compare's literal is sign-extended in the dword form too:
+    // v_cmp_lt_i64 s6, v[1:2], -100; v_cndmask_b32 v0, 0, 1, s6.
+    let [a, b] = vop3(0x0a1, 6, vgpr(1), 255, 0);
+    let [c, d] = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+    let shader = dwords(&[a, b, -100_i32 as u32, c, d]);
+    let pair = |n: i64| [n as u32, (n >> 32) as u32, 0, 0];
+    let cases = [(pair(-200), 1), (pair(-100), 0), (pair(-50), 0), (pair(1 << 40), 0)];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
+    run_cases(&shader, &inputs, |backend, i, inp, got| {
+        assert_eq!(got, cases[i].1, "{backend}: v_cmp_lt_i64 {inp:x?}, -100");
+    });
+}
+
+/// `VICTORY_CMP64_DWORDS` changes nothing while it is off: the module of an
+/// ordered 64-bit compare is byte for byte the one the switch's absence
+/// makes (the one i64 compare of before the switch); on, it is another.
+#[test]
+fn dword_compares_leave_the_translation_alone_while_off() {
+    // v_cmp_lt_u64 s20, v[1:2], v[2:3]; v_cndmask_b32_e64 v0, 0, 1, s20
+    let mut body = vop3(0x0e1, 20, vgpr(1), vgpr(2), 0x80).to_vec();
+    body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
+    let with = |on: Option<bool>| {
+        super::CMP64_DWORDS_FOR_TESTS.with(|g| g.set(on));
+        let shader = build_valu_cs(&body);
+        super::CMP64_DWORDS_FOR_TESTS.with(|g| g.set(None));
+        shader.dxil
+    };
+    // (The test binary has no VICTORY_CMP64_DWORDS unless one is set by hand.)
+    if std::env::var_os("VICTORY_CMP64_DWORDS").is_none() {
+        assert!(!super::cmp64_dwords());
+        assert_eq!(with(None), with(Some(false)));
+    }
+    assert_ne!(with(Some(false)), with(Some(true)));
+}
+
 #[test]
 fn bfe_signed_and_unsigned_match_rdna2() {
     // v_bfe_i32 v0, v1, v2, v3 (VOP3 opcode 0x149)

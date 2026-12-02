@@ -487,6 +487,8 @@ pub(crate) fn sync_heaps() {
         doing(4);
         let phase = crate::timeline::span("the heaps' records: those that waited");
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+            // (Their writes in bursts, in by the job's end: `host::batch`.)
+            let _batch = host::batch::slots(host);
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
@@ -698,6 +700,8 @@ pub(crate) fn sync_heaps() {
         doing(3);
         let phase = crate::timeline::span("the heaps' records: made");
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+            // (Their writes in bursts, in by the job's end: `host::batch`.)
+            let _batch = host::batch::slots(host);
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
@@ -884,7 +888,7 @@ pub(crate) fn sync_line(frames: f64) {
     tracing::info!(
         "the heaps' records' jobs per frame (VICTORY_SYNC_FINE={}, VICTORY_SYNC_IN_PLACE={}): on all threads {:.2} ms reading pages, \
          {:.2} comparing (in place: reading too), {:.2} sorting out; writes of slots {:.0} leaving the spans alone (VICTORY_SPANS_QUICK), \
-         {:.0} under their lock; {} pages read in place not all there",
+         {:.0} under their lock; {} pages read in place not all there{}",
         u8::from(sync_jobs().0 == SYNC_PAGES_FINE),
         u8::from(sync_in_place()),
         jobs[0],
@@ -892,7 +896,8 @@ pub(crate) fn sync_line(frames: f64) {
         jobs[2],
         quick[0],
         quick[1],
-        short
+        short,
+        host::batch::line(frames)
     );
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \

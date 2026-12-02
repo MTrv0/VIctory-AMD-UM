@@ -472,6 +472,18 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// How many presents may be in the line when a present call returns, now.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn behind_frames_most() -> usize {
+    behind::frames_most()
+}
+
+/// The submitting thread's counters as they stand (`host::series`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn behind_series() -> [u64; 16] {
+    behind::series()
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {

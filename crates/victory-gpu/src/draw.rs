@@ -680,6 +680,75 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     );
 }
 
+/// Diagnostics: indirect executions since the last line, by how their
+/// records were clamped: from an open batch, opening a batch, from a window
+/// clamped ahead, a window clamped, clamped alone.
+#[cfg(feature = "diagnostics")]
+static INDIRECT_PATHS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Diagnostics: open clamp batches ended since the last line, by why (the
+/// `END_*` numbers). Some 200 clamp passes a frame stay with the batches on,
+/// and nothing said which of these ends opens each next one.
+#[cfg(feature = "diagnostics")]
+static BATCH_ENDS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Why a batch ends: a copy into a buffer; the title's wait after dispatches
+/// wrote (`VICTORY_INDIRECT_BATCH=2`); a draw after dispatches that wrote;
+/// another host list or this one after its reset; a record of a source the
+/// batch cannot read; the table full (or the record not placeable); arguments
+/// in place after a write (renderer port 1); shaders that write buffers
+/// (`VICTORY_INDIRECT_BATCH=1`); a draw whose shaders store to buffers.
+const END_COPY: usize = 0;
+const END_SYNCED: usize = 1;
+const END_DRAW_AFTER_DISPATCHES: usize = 2;
+const END_LIST: usize = 3;
+const END_SOURCE: usize = 4;
+const END_FULL: usize = 5;
+const END_IN_PLACE: usize = 6;
+const END_WRITTEN: usize = 7;
+const END_STORING_DRAW: usize = 8;
+
+/// Counts an indirect execution by its path ([`INDIRECT_PATHS`]).
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+fn indirect_path(path: usize) {
+    #[cfg(feature = "diagnostics")]
+    INDIRECT_PATHS[path].fetch_add(1, Ordering::Relaxed);
+}
+
+/// With the copy statistics' line of waits: [`BATCH_ENDS`] and
+/// [`INDIRECT_PATHS`] per frame over `frames`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn indirect_batch_line(frames: f64) {
+    let e = BATCH_ENDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let n = INDIRECT_PATHS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    if e.iter().chain(&n).all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "  clamp batches ended per frame, by why (VICTORY_INDIRECT_BATCH={}): {:.1} a copy into a buffer, {:.1} the title's wait \
+         after writes, {:.1} a draw after dispatches, {:.1} another host list, {:.1} a source the batch cannot read (it reads {}), \
+         {:.1} its table full, {:.1} arguments in place after a write, {:.1} shaders that write buffers, {:.1} a draw that stores; \
+         indirect executions per frame by clamp: {:.1} from an open batch, {:.1} opening a batch, {:.1} from a window, {:.1} a \
+         window clamped, {:.1} clamped alone",
+        batches(),
+        e[END_COPY],
+        e[END_SYNCED],
+        e[END_DRAW_AFTER_DISPATCHES],
+        e[END_LIST],
+        e[END_SOURCE],
+        crate::indirect::batch::SOURCES,
+        e[END_FULL],
+        e[END_IN_PLACE],
+        e[END_WRITTEN],
+        e[END_STORING_DRAW],
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4]
+    );
+}
+
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
 /// or in windows ([`windows`])).
@@ -791,7 +860,6 @@ pub(crate) struct State {
     batch: Option<Batch>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
-    #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
@@ -2555,8 +2623,8 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                #[cfg(feature = "diagnostics")]
-                {
+                // (Kept only with device-removed data: nothing per bind without it.)
+                if crate::host::dred_on() || crate::host::dred_light() {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
@@ -2742,7 +2810,7 @@ impl State {
                 RootWrites::Yes => {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, len, pipeline);
-                    s.gpu_writes(list, a, len);
+                    crate::gpu_ro::shader_writes(s, list, a, len);
                 }
                 RootWrites::NotThisView => {
                     #[cfg(feature = "diagnostics")]
@@ -3604,6 +3672,12 @@ impl State {
                 host.texture_slot_checked(index)
             {
                 if crate::texture::fingerprint_for(at, len, was_live) == print {
+                    // A look the write tracking brought forward that finds the
+                    // memory as uploaded: the look the slot waited for stays at
+                    // its frame (`crate::descriptor::host::told`).
+                    if host.texture_slot_untold(index, write, frame) {
+                        continue;
+                    }
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     if was_live {
                         // Unchanged this frame (a 30 fps video between two of
@@ -3670,8 +3744,11 @@ impl State {
                     again_in = 1;
                 }
                 live = live_textures();
-                let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                // A change the write tracking told of ahead of this look is no
+                // change "with nothing to tell of it" (counted by `told`).
+                let told = host.texture_slot_told_found(index);
+                let n = if told { 0 } else { HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed) };
+                if !told && (n < 200 || n.is_multiple_of(1000)) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -4992,8 +5069,9 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if (crate::host::dred_on() || crate::host::dred_light())
+                        && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                    {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
                     }
                     // (The host takes 65,535 groups in a dimension: more is
@@ -5825,7 +5903,16 @@ impl State {
     fn buffers_written(&mut self) {
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+            _ => self.end_batch(END_WRITTEN),
+        }
+    }
+
+    /// Ends the open clamp batch, if any, counted by why ([`BATCH_ENDS`]).
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    fn end_batch(&mut self, why: usize) {
+        if self.batch.take().is_some() {
+            #[cfg(feature = "diagnostics")]
+            BATCH_ENDS[why].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -5833,7 +5920,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            self.end_batch(END_STORING_DRAW);
         }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
@@ -5845,13 +5932,19 @@ impl State {
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
-        self.batch = None;
+        self.end_batch(END_COPY);
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.end_if_written(END_SYNCED);
+    }
+
+    /// [`State::synced`], counted as `why`: a draw after dispatches waits
+    /// for them as the title's wait does.
+    fn end_if_written(&mut self, why: usize) {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
-            self.batch = None;
+            self.end_batch(why);
         }
     }
 
@@ -5869,24 +5962,32 @@ impl State {
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
-            self.batch = None;
+            self.end_batch(END_LIST);
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
-            self.synced();
+            self.end_if_written(END_DRAW_AFTER_DISPATCHES);
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
+            indirect_path(0);
             return Some((b.scratch.clone(), at));
         }
-        self.batch = None;
+        // The open batch cannot take it: its source is not one of the
+        // batch's, or its table is full.
+        let why = match &self.batch {
+            Some(b) if !b.table.knows(id) => END_SOURCE,
+            _ => END_FULL,
+        };
+        self.end_batch(why);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        indirect_path(1);
         Some((scratch, at))
     }
 
@@ -5996,7 +6097,7 @@ impl State {
         let alone = ordered && in_place_alone();
         if ordered {
             if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
-                self.batch = None;
+                self.end_batch(END_IN_PLACE);
             }
             self.window = None;
         }
@@ -6036,6 +6137,9 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
+        if batch.is_none() && hit.is_some() {
+            indirect_path(2);
+        }
         let (bounded, at) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
@@ -6071,8 +6175,10 @@ impl State {
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let bounded = if windowed && records > 1 {
+                    indirect_path(3);
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
+                    indirect_path(4);
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
                 };
                 let Some(bounded) = bounded else {
@@ -6108,7 +6214,6 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
-        #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
             self.mesh_scissor(list, true);
@@ -7234,7 +7339,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, written: bool) {
             if !write_skip() || stores && (written || !written_views()) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                crate::gpu_ro::shader_writes(&shadow, list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

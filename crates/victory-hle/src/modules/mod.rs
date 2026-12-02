@@ -70,6 +70,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(net::module());
     all.push(rpcrt4::module());
+    // `VICTORY_GPU_RO_SKIP` / `_CHECK`: the title's `VirtualProtect` (ahead
+    // of `xmem::lazy`'s, whose work it does too).
+    #[cfg(windows)]
+    if xmem::gpu_ro_watched() {
+        all.push(xmem::gpu_ro_module());
+    }
     #[cfg(windows)]
     all.push(xmem::module());
     // `VICTORY_LAZY_COMMIT=1`: the title's host calls that hand its memory

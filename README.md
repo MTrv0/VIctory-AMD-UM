@@ -32,6 +32,29 @@ or publisher.
 
 ## Where it stands (2026-11-30)
 
+**2026-12-01: even frames.** In the open world the frames came short and long
+in strict turn, about 30 and 60 ms where the mean said 46: of 120 frames, 51 to
+81 were long ones. A recorder of every frame's own share of the layer's
+counters (`VICTORY_FRAME_SERIES`) showed that neither frame ends on a wait: a
+frame that is all there and translated is worked through quickly, the title is
+let go at that show and has then only begun the next one, which is worked at
+beside the translating threads for twice as long. `scripts\play.ps1` now sets
+`VICTORY_SHOW_FLOOR=1`: a frame is not shown before 95 % of the middle time of
+the last eight has passed since the one before. Standing in one street on an
+RX 9070 XT: 2 to 7 long frames of 120, the slowest tenth at 54-55 ms where it
+was 58-61, the mean 48.5-48.9 ms against 46.0-47.6. No frame is dropped and the
+picture is the same; the frames that came early are shown 5 to 8 ms later.
+`-More @{VICTORY_SHOW_FLOOR='0'}` goes back.
+
+**2026-11-30/12-01: from a reading of astrongaimodel's "VIctory Native".** Most
+of what that line names was here already; eight things were ported, each off
+unless set, and run. One gave a gain here (unchanged ranges looked up by 1 MiB
+blocks, `VICTORY_NOTE_BLOCKS=1`: 1.7 to 0.9 ms a frame on the submitting
+thread). Descriptor writes in bursts and a pool of upload buffers work and
+showed no gain; three are in the tree and not usable as built (the rows below
+say why). The release build now keeps the card's fault records and has the
+sampling profiler.
+
 **2026-11-30: `scripts\play.ps1` starts without the eleven newest settings;
 `-Fast` sets them.** A tester on an RX 7900 XT who had played the build of
 2026-11-28 for more than twenty hours saw, on the builds after it, screen
@@ -435,6 +458,17 @@ is read.
 | `VICTORY_KEPT_SWEEP_SAFE=1` | Off unless set; for use with `-Fast`. The sweep above makes a slot again only when its new texture has had an upload and was not made while earlier lists may still run; otherwise the slot is left as it is and looked at again. Built 2026-11-30 after a code reading (an unfilled texture shows the leftovers of its memory block: square tiles of another texture); not yet judged in the game |
 | `VICTORY_SCRATCH_BY_COMMIT=0` | On unless `0`. While Windows has little commit left (the texture pool's rule, `VICTORY_SPARE_COMMIT_MB`), the lists' idle scratch memory is kept to 128 MB instead of 1 GiB. Only memory nothing holds is let go |
 | `VICTORY_SHED_RETRY=1` | Off unless set. When Windows refuses memory at the commit limit (title memory, the buffer shader writes are fetched into, a host list), the idle scratch memory and every empty texture and staging block are let go and the allocation is tried once more, before the title gets a null or the run ends. Not yet judged in the game |
+| `VICTORY_SHOW_FLOOR=0` | Set to `1` by `play.ps1` (95; or a percent from 50 to 100). A frame is not shown before that share of the middle time of the last eight shows has passed since the one before, at most 30 ms held: the frames of 30 and 60 ms in turn become frames of about 47 (2026-12-01: 2-7 long frames of 120 against 51-81; mean 48.5-48.9 ms against 46.0-47.6). No frame is dropped; early frames are shown later by the held time |
+| `VICTORY_FRAME_SERIES=1` | Diagnostics build. Every counter of the five-second lines read at each present; every 240 frames (or the number given, from 30) one line: how many frames were long, after how many frames the next long one came, how a frame's time goes with the next one's (-1: long and short in turn), which times and counts differ between the long frames and the rest, every frame's time, and the same for the title's own frame beginnings and present calls |
+| `VICTORY_FLIGHTS_AHEAD=<n>` | Off unless set. A submission is prepared only when at most n earlier ones are still on the card or being copied back. At 4 the frames are even and 8 ms longer (54 ms where the mean was 46); at 10 and more it does next to nothing. Kept for measuring; the floor above is what `play.ps1` uses |
+| `VICTORY_NOTE_BLOCKS=1` | Off unless set. Whether anything new was written in a range is answered by an index of 1 MiB blocks before the notes are walked: the looks cost 0.8-0.9 ms a frame on the submitting thread where they cost 1.7, twice measured (2026-11-30), with the same answers by test. Not a default yet |
+| `VICTORY_DESC_BATCH=1`, `VICTORY_DESC_NULLS=1` | Off unless set. Descriptors written into the card's heap in bursts of up to 32 (18-26 ns a write on an RX 9070 XT against 148-155), and null descriptors copied from ones made once. Both work; the thread that writes them took as long per slot either way in two runs: no gain shown here |
+| `VICTORY_UPLOAD_POOL_MB=<n>` | Off unless set. Up to n MB of the lists' upload buffers are kept for the next lists in place of made new. Works; only about 3 uploads a frame go this way here |
+| `VICTORY_CMP64_DWORDS=1` | Off unless set; part of the shader cache's key only while set. Ordered 64-bit integer compares are made of their two halves: the card's shader compiler orders some of them wrongly (324 of 800 cases on an RX 9070 XT with operands in overlapping register pairs). None of the title's six programs with such a compare has that shape |
+| `VICTORY_CARD_STEPS_LEARN=1` | Off unless set; not usable as built. Fills the title rewrites after sending are learned and done on the CPU from then on. One page learned sent three submissions a frame the slow way for the rest of the run |
+| `VICTORY_TITLE_WRITES_TELL=1` | Off unless set; not usable as built. A write under a texture picked by index was to bring its next look forward; in a whole run it brought none forward |
+| `VICTORY_GPU_RO_CHECK=1`, `VICTORY_GPU_RO_SKIP=1` | Off unless set. Memory the title makes read-only to the GPU is left out of the handling of shader writes; the check found nothing declared written there, so the skip removes nothing here |
+| `VICTORY_D3D12_DRED=faults` | Now read by the release build too, and what `play.ps1` gives it: the card's fault records without breadcrumbs. `light` (the diagnostics build's) adds the list and command a lost device stopped at |
 | `VICTORY_COPY_CLIP=0` | A texture copy larger than its destination level is passed whole, as before 2026-11-29 (still counted in the log) |
 | `VICTORY_PLACE_TAKEN=0` | With `-RayTracing`: a page placed on the card at a submission is sent again at the next look, as before 2026-11-29 |
 | `VICTORY_AMBIENT_TRUE_DEPTH=1` | Off. The stand-in for traced light reads the scene's depth from the resolve's depth view, not its stencil plane. Changes the picture without ray tracing; not looked at in play yet |
@@ -794,6 +828,13 @@ here.
   Windows worker that showed why it is needed.
 - **[skornuta/victory-memory-stack](https://github.com/skornuta/victory-memory-stack)**:
   read for its memory work; what of it is here came by way of VIctory-NVIDIA.
+- **astrongaimodel's "VIctory Native"** (a line from fxceless/victory-fork with
+  parts of several others): the look for unchanged ranges by blocks,
+  descriptor writes in bursts and cached null descriptors, the pool of upload
+  buffers, card steps that learn late writes, the tell of title writes to
+  textures picked by index, GPU-read-only memory left out of shader writes,
+  the 64-bit compare by halves and its test, the counters of why a clamp batch
+  ended, and the release build's fault records and profiler.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).

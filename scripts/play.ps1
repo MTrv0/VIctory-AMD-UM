@@ -37,10 +37,21 @@ $settings = @{
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'
 }
+# The release build reads the device-removed setting too now. It gets the fault records only:
+# breadcrumbs cost frame time, and the release build is the one for playing
+# (-More @{VICTORY_D3D12_DRED='light'} for the list and command a lost device stopped at).
+if ($Build -eq 'release') { $settings.VICTORY_D3D12_DRED = 'faults' }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+    # Even frames (2026-12-01, run "floor", standing in one street at 7,650-8,070 draws). Left
+    # alone the frames come short and long in turn, about 30 and 60 ms: 51-81 long ones of 120.
+    # With this a frame is not shown before 95 % of the middle time of the last eight has passed
+    # since the one before: 2-7 long of 120, the slowest tenth at 54-55 ms where it was 58-61, and
+    # the mean 48.5-48.9 ms against 46.0-47.6. No frame is dropped; the frames that came early are
+    # shown 5-8 ms later. To go back: -More @{VICTORY_SHOW_FLOOR='0'}
+    $settings.VICTORY_SHOW_FLOOR = '1'
     # Measured on an RX 9070 XT, 32 GB (2026-11-26): 70-73 ms a frame without these, 54 with.
     # The title's 185 MB graphics heap in place, without the clamp of each indirect draw alone
     # (45 ms a frame here; not needed since the raw twins fix), and the compares of buffers

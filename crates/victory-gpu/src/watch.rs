@@ -31,6 +31,9 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
 mod near;
+mod note_blocks;
+mod texture_blocks;
+pub(crate) use texture_blocks::{texture_blocks, texture_blocks_any};
 #[cfg(feature = "diagnostics")]
 mod submit_asking;
 #[cfg(feature = "diagnostics")]
@@ -74,6 +77,9 @@ impl Shard {
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
+        // Raised before the note goes in, never lowered: a block's newest
+        // note is never below a note of its pages (`note_blocks`).
+        note_blocks::raise(page, before.max(now));
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
             if now >= before {
@@ -887,6 +893,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         #[cfg(feature = "diagnostics")]
         submit_asking::tally(&[(submit_asking::WALK_NS, walking.elapsed().as_nanos() as u64)]);
+        // What the kernel kept for these pages is ours now: the textures
+        // picked by index there, which ask it of no one, are told
+        // (`VICTORY_TITLE_WRITES_TELL`).
+        crate::descriptor::host::told::title_wrote_pages(&pages);
         Some(pages)
     })
 }
@@ -1728,8 +1738,8 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    // (`VICTORY_NOTE_BLOCKS=1`: block by block, the same answer.)
+    (ranged != 0 || taken.iter().all(|&at| at != 0)) && note_blocks::unwritten(&j.notes, first, last, taken, ranged)
 }
 
 impl Tracked {
@@ -1963,6 +1973,8 @@ fn port6_count(what: usize, n: u64) {
 
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    note_blocks::line(frames);
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     if !port_guard() && n.iter().all(|&v| v == 0.0) {
         return;
@@ -2296,6 +2308,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         let opened = open(&g, at, at + 1);
         if opened != 0 {
             g.opened(block);
+            crate::descriptor::host::told::title_wrote(block * BLOCK, BLOCK, true);
         }
         return (opened, waited);
     }
@@ -2329,6 +2342,12 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         if opened != 0 {
             g.opened(block);
             port6_count(P6_FAULTS, 1);
+            // The title writes the block, and through it every view of its
+            // page: the textures picked by index there, which guard none of
+            // it themselves, are told (`VICTORY_TITLE_WRITES_TELL`).
+            for view in given.as_deref().unwrap_or(&[block]) {
+                crate::descriptor::host::told::title_wrote(view * BLOCK, BLOCK, true);
+            }
         }
         return (opened, waited);
     }
@@ -4005,6 +4024,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    crate::gpu_ro::freed(at, len, || allocation_end(at, at));
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

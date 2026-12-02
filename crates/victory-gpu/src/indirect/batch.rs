@@ -221,6 +221,12 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// Whether the pass reads the host copy `id` (diagnostics: why a batch
+    /// ends).
+    pub(crate) fn knows(&self, id: u64) -> bool {
+        self.sources.contains(&id)
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no

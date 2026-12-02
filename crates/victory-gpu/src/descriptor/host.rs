@@ -117,9 +117,10 @@ impl Made {
     /// and so have the slots that threads which go through parts of a heap in
     /// step are at (with one of 512 by the slot's lowest bits, they stood 2 to
     /// 4 ms a frame of each in each other's way, run b5-small).
-    fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+    /// (Kept to the end of a burst of writes over these slots: [`batch`].)
+    fn lock(&self, index: u32) -> batch::Held<'_> {
         let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
-        crate::list::thin::locked(&self.locks[lock], crate::list::thin::Cost::Slot)
+        batch::lock(&self.locks[lock], self)
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -671,6 +672,10 @@ pub(crate) use kept::kept_line;
 /// when its bytes say it is the same texture (`VICTORY_KEEP_MOVED`).
 mod moved;
 
+/// Title writes found under a texture picked by index bring its next look
+/// forward (`VICTORY_TITLE_WRITES_TELL`).
+pub(crate) mod told;
+
 /// The gray stand-in for a slot whose texture waits (`VICTORY_WAIT_STANDIN`).
 mod standin;
 #[cfg(feature = "diagnostics")]
@@ -683,6 +688,9 @@ mod cube_arrays;
 /// Lists that hold what their fresh tables show (`VICTORY_LIST_HOLDS`).
 mod holds;
 pub(crate) use holds::{Held, Runs, let_go, list_holds};
+
+/// Slots' descriptor writes made in bursts (`VICTORY_DESC_BATCH`).
+pub(crate) mod batch;
 
 /// A recording's views kept for it while threads turn to others
 /// (`VICTORY_LIST_VIEWS_OWNED`).
@@ -1304,6 +1312,10 @@ struct Waiting {
     waited: bool,
     /// When a look last found its memory away (or no more of it): 0 none.
     away: u64,
+    /// For a slot waiting for a look ([`TextureQueue::recheck`]) that the
+    /// write tracking brought forward (`told`): the frame the look was due
+    /// at before. 0: not brought forward.
+    told: u64,
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -1417,7 +1429,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, told: 0 });
     }
 
     /// What a slot written again keeps of its wait.
@@ -1618,8 +1630,11 @@ impl TextureQueue {
         live: bool,
     ) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
+            (w.due, w.looks, w.mapped, w.told) = (due, 1, 0, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+            if looks == 0 {
+                told::uploaded(at);
+            }
             if live {
                 self.live.insert(index);
             } else {
@@ -1645,7 +1660,7 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, told: 0 });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2568,7 +2583,7 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
+        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || told::waiting())
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2680,6 +2695,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        self.texture_slots_title_wrote(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
@@ -3736,6 +3752,7 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        batch::before_direct();
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3801,7 +3818,8 @@ impl HostHeap {
         };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
+        // (In a burst: once the slot's new descriptor is in, [`batch`].)
+        if let Some(old) = old.and_then(batch::retire_later) {
             crate::host::retire_resource(old);
         }
     }
@@ -4052,6 +4070,10 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        // With the others of a burst, at its end ([`batch`]).
+        if !self.sampler && batch::defer(self.cpu(to), which) {
+            return;
         }
         let (Some(from), Some(host)) = (staged(self.sampler, which), host()) else {
             return; // made in place
@@ -4375,7 +4397,10 @@ impl HostHeap {
     /// Slot `index` is made from record `key` and stays so (0: not). Under
     /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {
-        if let Some(quick) = self.quick.get(index as usize) {
+        // (In a burst: once the slot's descriptor is in, [`batch`].)
+        if let Some(quick) = self.quick.get(index as usize)
+            && !batch::quick(quick, key)
+        {
             quick.store(key, std::sync::atomic::Ordering::Release);
         }
     }
@@ -4446,6 +4471,10 @@ impl HostHeap {
 fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     /// Threads at a time that have slots; more make views in place.
     const THREADS: u32 = 4096;
+    // A burst's slots while one is open on this thread ([`batch`]).
+    if !sampler && let Some(at) = batch::staged(which) {
+        return Some(at);
+    }
     struct Stage {
         starts: [usize; 2],
         steps: [usize; 2],
@@ -6103,6 +6132,10 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // (Copied from one made once: [`batch::nulls_on`].)
+    if batch::nulls_on() && batch::null_into(batch::null_kind(view), at) {
+        return;
+    }
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
@@ -6196,6 +6229,9 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if batch::null_into(batch::Null::Buffer, at) {
+        return;
+    }
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -6248,6 +6284,9 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if batch::null_into(batch::Null::View, at) {
+        return;
+    }
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,

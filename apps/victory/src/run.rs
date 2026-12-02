@@ -301,6 +301,11 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // The sampling profiler in release builds too (`VICTORY_PROFILE`; nothing
+    // starts unless it is set). Phase 0: only diagnostics builds tell the
+    // frame's phase.
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    victory_loader::profile_on_schedule(|| 0);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

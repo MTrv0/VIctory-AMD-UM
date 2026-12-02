@@ -228,6 +228,13 @@ fn build() -> [u8; 32] {
             );
             bytes.extend_from_slice(b"VICTORY_QUAD_GUARD=1\0");
         }
+        // Ordered 64-bit integer compares by their dwords
+        // (`VICTORY_CMP64_DWORDS=1`, off by default): only while on, so that
+        // the translations cached without it keep their key.
+        if victory_shader::emit::cmp64_dwords() {
+            tracing::info!("VICTORY_CMP64_DWORDS=1: ordered 64-bit integer compares go by their two dwords");
+            bytes.extend_from_slice(b"VICTORY_CMP64_DWORDS=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -1079,6 +1086,44 @@ mod switch_key_tests {
         assert_ne!(default_key, preserve);
         assert_ne!(ftz, preserve);
         assert_ne!(default_key, quads);
+    }
+
+    /// `VICTORY_CMP64_DWORDS=1` gives translations a key of its own; unset or
+    /// set otherwise it leaves the key as it was before the switch, so no
+    /// cached translation is made again. A child run per setting, as above.
+    #[test]
+    fn dword_compares_key_the_cache_only_while_on() {
+        const CHILD: &str = "VICTORY_CACHE_CMP64_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\ncmp64-cache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let key = |value: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "shader_cache::switch_key_tests::dword_compares_key_the_cache_only_while_on",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove("VICTORY_SHADER_KEY")
+            .env_remove("VICTORY_CMP64_DWORDS");
+            if let Some(value) = value {
+                cmd.env("VICTORY_CMP64_DWORDS", value);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("cmp64-cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let default_key = key(None);
+        assert_eq!(default_key, key(Some("0")), "VICTORY_CMP64_DWORDS=0 is the default");
+        assert_eq!(default_key, key(Some("")), "an empty value is the default");
+        assert_ne!(default_key, key(Some("1")), "VICTORY_CMP64_DWORDS=1 must use a key of its own");
     }
 
     #[test]

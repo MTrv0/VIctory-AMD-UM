@@ -128,6 +128,8 @@ impl HostHeap {
         if first >= end {
             return;
         }
+        // (A burst's writes go in first: these are made past it.)
+        super::batch::before_direct();
         let copy = |to: u32, count: u32| {
             let mut done = 0;
             while done < count {
