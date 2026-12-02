@@ -400,6 +400,9 @@ $xaml = @'
           <StackPanel x:Name="RunChecks" Margin="0,4,0,0"/>
           <Button x:Name="PlayBtn" Style="{StaticResource Go}" Content="Play" FontSize="18" Padding="14,12" Margin="0,14,0,0"/>
           <Button x:Name="WarmBtn" Style="{StaticResource Btn}" Content="Warm up only" Margin="0,8,0,0"/>
+          <Button x:Name="AllBtn" Style="{StaticResource Btn}" Content="Prebuild everything (about an hour, once)" Margin="0,8,0,0"/>
+          <TextBlock Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,0"
+                     Text="Without it the game runs all the same, but the first time something new is drawn on this PC (a gun's first shot, an explosion, a new place) the picture can stand still for up to a second while it is built; after that it is remembered. Prebuilding builds all of it now, without starting the game: about an hour on an 8-core PC with nothing else running, longer on fewer cores. It says how far it is; you can close it and it goes on where it was the next time. Do it once, and again after a new graphics driver or a new build. It needs one earlier start into the world with &quot;Write this run's pipelines down&quot; ticked."/>
           <TextBlock Style="{StaticResource Label}" Text="As a command"/>
           <TextBox x:Name="CmdBox" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Cascadia Mono, Consolas" FontSize="11"
                    MaxHeight="150" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top"/>
@@ -575,7 +578,7 @@ function Get-More {
     }
     return @{ pairs = $pairs; bad = $bad }
 }
-function Get-PlayCommand([switch]$WarmOnly, [string]$LogName = '<time>') {
+function Get-PlayCommand([switch]$WarmOnly, [switch]$All, [string]$LogName = '<time>') {
     $p = @('scripts\play.ps1', '-Exe', (Quote $state.exe))
     if ($state.preset -eq 'fast') { $p += '-Fast' } elseif ($state.preset -eq 'safe') { $p += '-Safe' }
     if ($state.rt) { $p += '-RayTracing' }
@@ -584,7 +587,7 @@ function Get-PlayCommand([switch]$WarmOnly, [string]$LogName = '<time>') {
     if ($state.framegen) { $p += '-FrameGen' }
     if ($state.build -eq 'release') { $p += '-Build', 'release' }
     if ($state.record) { $p += '-Record' }
-    if ($WarmOnly) { $p += '-WarmOnly' } elseif (-not $state.warm) { $p += '-NoWarm' }
+    if ($WarmOnly) { $p += '-WarmOnly'; if ($All) { $p += '-WarmAll' } } elseif (-not $state.warm) { $p += '-NoWarm' }
     $more = (Get-More).pairs
     if ($more.Count) { $p += '-More', ('@{' + (($more.Keys | ForEach-Object { "$_=$(Quote $more[$_])" }) -join '; ') + '}') }
     $line = $p -join ' '
@@ -685,6 +688,7 @@ function Update-Play {
     Show-Checks $ui.RunChecks $checks.list
     $ui.PlayBtn.IsEnabled = -not $checks.stop
     $ui.WarmBtn.IsEnabled = -not $checks.stop
+    $ui.AllBtn.IsEnabled = -not $checks.stop
     $ui.CmdBox.Text = Get-PlayCommand
     Set-Step 3 $false $(if (Test-Running) { 'running' } elseif ($checks.stop) { '' } else { 'ready' })
     Save-State
@@ -778,11 +782,11 @@ function Start-Console([string]$Script) {
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
     Start-Process -FilePath 'powershell.exe' -WorkingDirectory $root -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded
 }
-function Start-Play([switch]$WarmOnly) {
+function Start-Play([switch]$WarmOnly, [switch]$All) {
     Update-Play
     if ((Get-RunChecks).stop) { return }
     if ($state.log) { [void](New-Item -ItemType Directory -Force (Join-Path $root 'target\logs')) }
-    $line = Get-PlayCommand -WarmOnly:$WarmOnly -LogName (Get-Date -Format 'yyyyMMdd-HHmmss')
+    $line = Get-PlayCommand -WarmOnly:$WarmOnly -All:$All -LogName (Get-Date -Format 'yyyyMMdd-HHmmss')
     # The command is the first line of what the console shows and of the log, so a log says
     # what it is a run of.
     $tee = $line.IndexOf(' *>&1 | Tee-Object ')
@@ -895,6 +899,7 @@ foreach ($box in 'RtBox', 'FgBox', 'WarmBox', 'RecordBox', 'LogBox', 'PanelBox',
 $ui.MoreBox.Add_TextChanged({ if (-not $script:loading) { Update-Play } })
 $ui.PlayBtn.Add_Click({ Start-Play })
 $ui.WarmBtn.Add_Click({ Start-Play -WarmOnly })
+$ui.AllBtn.Add_Click({ Start-Play -WarmOnly -All })
 $ui.CopyBtn.Add_Click({ [Windows.Clipboard]::SetText($ui.CmdBox.Text) })
 $ui.LogsBtn.Add_Click({
     $logs = Join-Path $root 'target\logs'

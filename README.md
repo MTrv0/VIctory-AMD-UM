@@ -46,6 +46,20 @@ was 58-61, the mean 48.5-48.9 ms against 46.0-47.6. No frame is dropped and the
 picture is the same; the frames that came early are shown 5 to 8 ms later.
 `-More @{VICTORY_SHOW_FLOOR='0'}` goes back.
 
+**2026-12-01: the freeze at a shot.** A frame of half a second to a second at
+the first shot of a gun, and shorter hitches when aiming, were looked into with
+a recorder of what the process does while a pad's trigger is held
+(`VICTORY_TRIGGER_WATCH`). They are the first drawing of an effect on this PC:
+its pipelines were never made, the frame waits for them (up to half a second a
+frame), and one compile in the driver takes from 2 ms to a second, a few of
+them 9 to 16 s. A worker making a pipeline that a draw waits for now runs at
+normal priority for it (`VICTORY_PIPELINE_URGENT`, on); that is not enough for
+the long ones. What removes it is making every pipeline on record ahead:
+`scripts\play.ps1 -WarmOnly -WarmAll`, or **Prebuild everything** in the
+launcher; about an hour for 83,579 pipelines on 8 cores, once for a build and
+a driver (see "The warm-up before the start"). The pad's rumble calls were
+timed too and cost nothing.
+
 **2026-11-30/12-01: from a reading of astrongaimodel's "VIctory Native".** Most
 of what that line names was here already; eight things were ported, each off
 unless set, and run. One gave a gain here (unchanged ranges looked up by 1 MiB
@@ -460,6 +474,8 @@ is read.
 | `VICTORY_SHED_RETRY=1` | Off unless set. When Windows refuses memory at the commit limit (title memory, the buffer shader writes are fetched into, a host list), the idle scratch memory and every empty texture and staging block are let go and the allocation is tried once more, before the title gets a null or the run ends. Not yet judged in the game |
 | `VICTORY_SHOW_FLOOR=0` | Set to `1` by `play.ps1` (95; or a percent from 50 to 100). A frame is not shown before that share of the middle time of the last eight shows has passed since the one before, at most 30 ms held: the frames of 30 and 60 ms in turn become frames of about 47 (2026-12-01: 2-7 long frames of 120 against 51-81; mean 48.5-48.9 ms against 46.0-47.6). No frame is dropped; early frames are shown later by the held time |
 | `VICTORY_FRAME_SERIES=1` | Diagnostics build. Every counter of the five-second lines read at each present; every 240 frames (or the number given, from 30) one line: how many frames were long, after how many frames the next long one came, how a frame's time goes with the next one's (-1: long and short in turn), which times and counts differ between the long frames and the rest, every frame's time, and the same for the title's own frame beginnings and present calls |
+| `VICTORY_PIPELINE_URGENT=0` | On unless `0`. A pipeline worker making a pipeline that a draw waits for runs at normal priority until it is made, in place of the workers' lowest (2026-12-01: a shot's first drawing waited 505 ms for 13 pipelines; with it a single compile of about a second still held a frame, so it shortens the wait and does not remove it) |
+| `VICTORY_TRIGGER_WATCH=<file>` | Every build; off unless set (`1`: `trigger-watch.txt`). A line for every press of a pad's trigger: how long each was held, the frames' times at rest before, with the left alone, the right alone, both, and after, each long frame with the pull before it, and the rumble calls' time; the stacks of the busiest threads by what was held (and while a frame is overdue) in the file. It stops 28 threads for a moment every 10 ms while a trigger is held |
 | `VICTORY_FLIGHTS_AHEAD=<n>` | Off unless set. A submission is prepared only when at most n earlier ones are still on the card or being copied back. At 4 the frames are even and 8 ms longer (54 ms where the mean was 46); at 10 and more it does next to nothing. Kept for measuring; the floor above is what `play.ps1` uses |
 | `VICTORY_NOTE_BLOCKS=1` | Off unless set. Whether anything new was written in a range is answered by an index of 1 MiB blocks before the notes are walked: the looks cost 0.8-0.9 ms a frame on the submitting thread where they cost 1.7, twice measured (2026-11-30), with the same answers by test. Not a default yet |
 | `VICTORY_DESC_BATCH=1`, `VICTORY_DESC_NULLS=1` | Off unless set. Descriptors written into the card's heap in bursts of up to 32 (18-26 ns a write on an RX 9070 XT against 148-155), and null descriptors copied from ones made once. Both work; the thread that writes them took as long per slot either way in two runs: no gain shown here |
@@ -498,6 +514,11 @@ steps, and shows first the one that is not done yet:
    the run; other switches as `NAME=value`), a line saying what is missing if
    something is, and **Play**. The title starts in a console window of its
    own, as below.
+   **Prebuild everything** under it makes every pipeline on record without
+   starting the game (about an hour on 8 cores, once for a build and a
+   driver; it can be closed and goes on where it was). Without it the game
+   runs all the same, and the first drawing of something new on your PC (a
+   gun's first shot, an explosion) can stand still for up to a second.
 
 The launcher is a PowerShell script (`scripts\launcher.ps1`), so there is
 nothing to build or install for it, and it does nothing `scripts\play.ps1`
@@ -706,6 +727,19 @@ after such a run made 4,419 pipelines in 22 s before the title's first line
 was smoother. Without a record the title compiles its
 pipelines as it loads and draws, as before, and the first sessions with a new
 build or driver hitch until the driver's cache has them.
+
+**Every pipeline on record (2026-12-01).** The start's warm-up makes only the
+pipelines earlier runs drew with, so the first drawing of anything else still
+waits for its compile in the middle of play. `-WarmAll` (with `-WarmOnly`: no
+start) makes all that the record holds: measured here on 1,500 not made
+before, 2 ms each at the median, a third of a second for one in ten, 9 to
+16 s for a few; about 8 processor-hours for 83,579, an hour with 8 processes.
+It prints how far it is every 1,000, can be stopped and goes on where it was;
+`-WarmLimit <n>` makes at most n this time. `-WarmBehind` starts the game at
+once and makes them beside it in two processes at idle priority (about 0.5 GB
+each; not started with under 8 GB left to commit; not yet run with the game
+here). A pipeline the title creates only in a run that was not recorded is
+not in the record: one more run with `-Record` writes it down.
 
 By hand (both can be stopped and go on later):
 

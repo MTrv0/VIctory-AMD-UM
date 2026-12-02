@@ -15,6 +15,13 @@
 # -Shaders      the shader archives to translate (else the files named shaders* beside -Exe)
 # -Record       this run writes down every pipeline the title creates, for the warm-ups after it
 # -NoWarm       start at once, as before 2026-11-30    -WarmOnly   warm up and do not start
+# -WarmAll      the warm-up makes EVERY pipeline on record, not only those earlier runs drew with: the first
+#               use of an effect (a shot, an explosion) then finds it made. Once for a build and a driver;
+#               long (it says how far it is; Ctrl+C stops it and the next -WarmAll goes on). -WarmLimit <n>:
+#               at most n of them this time.
+# -WarmBehind   nobody waits: while the game runs, two processes at idle priority make the pipelines on
+#               record that are not made yet (about 0.5 GB of memory each; not started with under 8 GB
+#               left to commit). They stop with the game and go on at the next start with -WarmBehind.
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -29,7 +36,10 @@ param(
     [string[]]$Shaders = @(),
     [switch]$Record,
     [switch]$NoWarm,
-    [switch]$WarmOnly
+    [switch]$WarmOnly,
+    [switch]$WarmAll,
+    [switch]$WarmBehind,
+    [int]$WarmLimit = 0
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -256,10 +266,29 @@ try {
             if ($LASTEXITCODE -eq 0) { Add-Content $stamps $stamp }
             else { Write-Host "Warm-up: the translation ended early (exit code $LASTEXITCODE); the title translates what is missing as it goes." }
         }
-        $warm = @(& $victory warm --used | ForEach-Object { Write-Host $_; $_ })
+        # (-WarmAll: every pipeline on record; else those earlier runs drew with.)
+        [string[]]$which = if ($WarmAll) { if ($WarmLimit -gt 0) { '--limit', "$WarmLimit" } else { @() } } else { '--used' }
+        $warm = @(& $victory warm @which | ForEach-Object { Write-Host $_; $_ })
         if ($warm -match '^0 pipelines known') {
             Write-Host "Warm-up: no pipelines are on record, so none can be made ahead. One run with -Record writes them down; the starts after it make them here."
         }
     }
+    # -WarmBehind: the rest of the pipelines on record, made beside the game (the processes are
+    # the warm-up's own, at idle priority; the game's own start counts as one of the ten whose
+    # compiles the driver keeps where the runs read them).
+    if ($WarmBehind -and -not $WarmOnly -and -not $NoWarm) {
+        $left = (Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory / 1MB
+        if ($left -ge 8) {
+            $env:VICTORY_WARM_PROCESSES = '2'
+            $behindLog = Join-Path (Split-Path $victory) 'warm-behind.log'
+            $behind = Start-Process $victory -ArgumentList 'warm' -WindowStyle Hidden -PassThru -RedirectStandardOutput $behindLog
+            try { $behind.PriorityClass = 'Idle' } catch { }
+            Remove-Item Env:VICTORY_WARM_PROCESSES
+            Write-Host "Warm-up beside the game: the pipelines not made yet, two processes at idle priority (its lines: $behindLog)."
+        } else { Write-Host ("Warm-up beside the game: not started, {0:N1} GB left to commit (8 wanted)." -f $left) }
+    }
     if (-not $WarmOnly) { & $victory run $Exe --execute --console $console }
-} finally { Pop-Location }
+} finally {
+    if ($behind -and -not $behind.HasExited) { & taskkill /PID $behind.Id /T /F | Out-Null }
+    Pop-Location
+}

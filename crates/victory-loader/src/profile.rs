@@ -37,15 +37,15 @@ fn asked(list: &str) -> Option<(Duration, Duration, Duration, String)> {
     Some((of(from)?, of(to)?, of(ms / 1000.0)?, file)).filter(|(a, b, ms, f)| a < b && !ms.is_zero() && !f.is_empty())
 }
 
-struct Thread {
-    handle: HANDLE,
-    start: String,
-    name: String,
+pub(crate) struct Thread {
+    pub(crate) handle: HANDLE,
+    pub(crate) start: String,
+    pub(crate) name: String,
     /// Its processor time, 100 ns: at first, when last chosen, now.
-    first: u64,
+    pub(crate) first: u64,
     last: u64,
-    now: u64,
-    samples: u64,
+    pub(crate) now: u64,
+    pub(crate) samples: u64,
 }
 
 fn cpu(thread: HANDLE) -> u64 {
@@ -111,7 +111,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
 }
 
 /// Opens the threads that are new, and chooses the ones to sample.
-fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
+pub(crate) fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     for id in other_threads() {
         threads.entry(id).or_insert_with(|| {
             // SAFETY: opens a thread of our own process; kept open for the

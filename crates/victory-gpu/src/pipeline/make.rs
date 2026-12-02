@@ -36,6 +36,10 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// A draw waits for it now ([`urge`]), and the worker that has it (its
+    /// slot and one; 0: none yet).
+    urgent: AtomicBool,
+    maker: AtomicUsize,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -72,6 +76,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
+            maker: AtomicUsize::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -601,6 +607,7 @@ fn wait(p: &Pending, frame: u64) {
     if left.is_zero() {
         return;
     }
+    urge(p);
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
     let (lock, done) = &DONE;
@@ -640,6 +647,64 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+}
+
+/// Whether a worker making a pipeline that a draw waits for runs as the
+/// title's own threads do for that pipeline's time (on;
+/// `VICTORY_PIPELINE_URGENT=0`: at the workers' low priority, as before).
+///
+/// Why: the workers run at the lowest priority so that a cold cache's
+/// hundreds of pipelines do not take the processors from the title. But a
+/// draw that waits stands for up to the frame's whole budget, half a
+/// second, on a thread the system runs last, with every processor busy.
+/// Run `triggers` of 2026-12-01 (aiming and firing, a warm cache): 13
+/// pipelines first used at a shot, 9.4 ms a frame "waiting for pipelines"
+/// over 79 frames, one frame of 505 ms; the translating threads were seen
+/// in the wait and the workers in the driver's compiler. A thread that
+/// waits leaves its processor free: one worker is raised for each.
+fn urgent_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_URGENT").is_none_or(|v| v != "0"))
+}
+
+/// The workers' thread handles by slot (0: none), for [`urge`].
+static WORKERS: [std::sync::atomic::AtomicIsize; 128] = [const { std::sync::atomic::AtomicIsize::new(0) }; 128];
+
+/// Pipelines made by a worker raised for them, and how often a waiting
+/// draw raised a worker that had the pipeline already (for the log).
+static URGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A draw is about to wait for `p`: the worker that has it runs at normal
+/// priority until it is made, or the one that takes it will.
+fn urge(p: &Pending) {
+    if !urgent_on() || p.urgent.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let maker = p.maker.load(Ordering::SeqCst);
+    if maker != 0 && p.made.get().is_none() {
+        raise(maker - 1);
+        URGED[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Sets the worker in `slot` to normal priority.
+fn raise(slot: usize) {
+    let Some(handle) = WORKERS.get(slot).map(|h| h.load(Ordering::Relaxed)).filter(|&h| h != 0) else {
+        return;
+    };
+    // SAFETY: a handle of one of our workers, which live as long as the
+    // process; a plain call.
+    unsafe {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+        let _ = SetThreadPriority(HANDLE(handle as *mut _), THREAD_PRIORITY_NORMAL);
+    }
+}
+
+/// Pipelines made by a raised worker and workers raised while making, since
+/// the start (for the frame's lines).
+pub(crate) fn urged() -> [u64; 2] {
+    [URGED[0].load(Ordering::Relaxed), URGED[1].load(Ordering::Relaxed)]
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -820,18 +885,38 @@ fn spawn_worker(screens_only: bool) -> bool {
             // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
             let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
             // SAFETY: a plain call on our own thread.
-            unsafe {
+            let own = unsafe {
                 use windows::Win32::System::Threading::*;
                 let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
-            }
+                // A handle others can raise this thread by ([`urge`]).
+                if let (Some(place), Ok(handle)) =
+                    (WORKERS.get(slot), OpenThread(THREAD_SET_INFORMATION, false, GetCurrentThreadId()))
+                {
+                    place.store(handle.0 as isize, Ordering::Relaxed);
+                }
+                priority
+            };
             loop {
                 let p = next(screens_only);
+                // A draw waits for it already: at normal priority from the
+                // start. (One that comes to wait later raises this thread.)
+                p.maker.store(slot + 1, Ordering::SeqCst);
+                if urgent_on() && p.urgent.load(Ordering::SeqCst) {
+                    raise(slot);
+                    URGED[0].fetch_add(1, Ordering::Relaxed);
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
+                }
+                // Back to the workers' own priority, whoever raised it.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), own);
                 }
                 if p.was_slow.load(Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -919,6 +1004,42 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A draw that comes to wait for a pipeline a worker already has raises
+    /// that worker from the lowest priority to normal, once.
+    #[test]
+    fn a_waiting_draw_raises_the_worker_that_has_its_pipeline() {
+        use windows::Win32::System::Threading::*;
+        if !urgent_on() {
+            return;
+        }
+        const SLOT: usize = 127;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: plain calls on this thread.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                let handle = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, false, GetCurrentThreadId());
+                WORKERS[SLOT].store(handle.unwrap().0 as isize, Ordering::Relaxed);
+            }
+            ready_tx.send(()).unwrap();
+            stop_rx.recv().ok();
+            // SAFETY: a plain call on this thread.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        });
+        ready_rx.recv().unwrap();
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.maker.store(SLOT + 1, Ordering::Relaxed);
+        let raised = urged()[1];
+        urge(&p);
+        urge(&p);
+        assert_eq!(urged()[1], raised + 1);
+        stop_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), THREAD_PRIORITY_NORMAL.0);
+        WORKERS[SLOT].store(0, Ordering::Relaxed);
     }
 
     /// A pipeline the compiler crashed on is not made again: no compile.

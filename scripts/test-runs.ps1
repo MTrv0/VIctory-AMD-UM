@@ -443,6 +443,25 @@ $runs = @(
        About = 'As "floor", and in half the stretches the game may also get two frames ahead of our layer in place of one (never tried before): four combinations of 30 s.'
        Do = 'As "floor", standing for the whole 8 minutes.'
        Look = 'Which stretches are steady, which fast? Anything wrong in the picture or a freeze in some stretches only (then tell me the time).' }
+    # The freeze at a shot and the lag while aiming (2026-12-01). "triggers": the trigger watch
+    # (VICTORY_TRIGGER_WATCH): a line for every press of a trigger (the frames' times before, in and
+    # after it, each long frame with the pull before it, the rumble calls' time) and the stacks of
+    # the busiest threads by what was held, in target\runs\triggers.stacks. Nothing else is changed.
+    @{ Name = 'triggers'; Minutes = 4; Extra = $true
+       More = @{ VICTORY_TRIGGER_WATCH = (Join-Path (Split-Path $PSScriptRoot) 'target\runs\triggers.stacks') }
+       About = 'Measuring only: what the game and our layer do while a trigger is held. Nothing is changed in how it plays (the measuring itself costs a little while a trigger is held).'
+       Do = 'Load your save with a gun in hand and wait until the picture is whole. Stand 20 s touching no trigger. Then, with a few seconds of nothing between each: AIM (left trigger) for 10 s, three times; FIRE without aiming (right trigger, single shots), five times; AIM AND FIRE, five times. Then walk for 20 s touching no trigger and close the game.'
+       Look = 'Did the freeze at a shot and the lag while aiming come as usual? At every shot or only at the first ones? Was there sound and rumble at the shots?' }
+    # "triggers3": the fix for what "triggers" found (a frame of 505 ms at a shot: 13 pipelines first
+    # used there, each made by a worker at the lowest priority while the frame waited for it): a
+    # worker making a pipeline that a draw waits for runs at normal priority (VICTORY_PIPELINE_URGENT,
+    # on). The pipelines of the earlier runs' shots are made by now: this run needs effects NOT SEEN
+    # BEFORE on this PC, or it shows nothing.
+    @{ Name = 'triggers3'; Minutes = 4; Extra = $true
+       More = @{ VICTORY_TRIGGER_WATCH = (Join-Path (Split-Path $PSScriptRoot) 'target\runs\triggers3.stacks') }
+       About = 'The fix for the freeze at a shot: the effect''s first drawing on this PC is prepared at full speed while the frame waits for it. The effects of your earlier shots are prepared already, so this run must show NEW ones.'
+       Do = 'Load your save and wait until the picture is whole. Stand 20 s touching no trigger. Then use weapons and targets you did NOT use in the runs before: another gun, shots at a car (glass, tyres, the tank), at water, at a wall close by, an explosive if you have one; aim for a few seconds before some of the shots. Then walk 20 s touching no trigger and close the game.'
+       Look = 'At the FIRST shot of each new kind: a freeze as before, a short hitch, or nothing? Was any effect missing at a first shot (no flash, no smoke, no sparks)?' }
     # ONE RUN for memory (-Run remem): three settings that were in the tree and never run, each
     # read on a memory line of its own (the windows, the staging of textures, "the rest"), so one
     # run says what each gave. No code is new in it. Compare with reall-warm.log.

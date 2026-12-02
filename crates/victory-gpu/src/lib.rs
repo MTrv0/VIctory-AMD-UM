@@ -154,6 +154,13 @@ pub fn frame_phase() -> u32 {
     copystat::phase()
 }
 
+/// Frames shown so far (presents counted by the frame-rate line), for the
+/// trigger watch.
+#[cfg(windows)]
+pub fn frames_shown() -> u64 {
+    host::FRAMES_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()

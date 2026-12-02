@@ -306,6 +306,16 @@ pub fn run(
     // frame's phase.
     #[cfg(all(windows, not(feature = "diagnostics")))]
     victory_loader::profile_on_schedule(|| 0);
+    // What the process does while a pad's trigger is held, in every build
+    // (`VICTORY_TRIGGER_WATCH`; nothing starts unless it is set).
+    #[cfg(windows)]
+    victory_loader::watch_triggers(
+        || victory_loader::TriggerMoment {
+            held: victory_hle::modules::gameinput::triggers_held(),
+            shows: victory_hle::frames_shown(),
+        },
+        victory_hle::modules::gameinput::watch_notes,
+    );
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

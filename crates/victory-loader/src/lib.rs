@@ -36,6 +36,10 @@ pub mod resolve;
 // unless set); the stack dumps beside it stay in diagnostics builds.
 #[cfg(windows)]
 mod profile;
+// What the process does while a trigger is held (`VICTORY_TRIGGER_WATCH`,
+// nothing started unless set).
+#[cfg(windows)]
+mod trigger;
 #[cfg(windows)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod stacks;
@@ -64,6 +68,8 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(windows)]
 pub use profile::profile_on_schedule;
+#[cfg(windows)]
+pub use trigger::{LEFT as TRIGGER_LEFT, Moment as TriggerMoment, RIGHT as TRIGGER_RIGHT, trigger_watch_asked, watch_triggers};
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, set_before_thread_shutdown};
 #[cfg(windows)]

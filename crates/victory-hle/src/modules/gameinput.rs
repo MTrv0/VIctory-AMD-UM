@@ -127,6 +127,90 @@ pub(crate) fn cursor_locked() -> bool {
     CURSOR_LOCKED.load(Ordering::Relaxed)
 }
 
+/// The triggers held, for the trigger watch (`VICTORY_TRIGGER_WATCH`): bit 0
+/// the left, bit 1 the right, of the pad the title sees.
+static HELD: AtomicU32 = AtomicU32::new(0);
+
+/// A trigger counts as pulled from here, and as let go under [`LET_GO`]
+/// (a finger resting at the edge is one pull, not many).
+const PULLED: f32 = 0.5;
+const LET_GO: f32 = 0.25;
+
+/// Which triggers are held (bit 0 left, bit 1 right) once `pad` is read,
+/// when `was` were held before.
+fn held(was: u32, pad: &PadState) -> u32 {
+    let one = |bit: u32, level: f32| {
+        let at = if was & bit != 0 { LET_GO } else { PULLED };
+        if level > at { bit } else { 0 }
+    };
+    one(1, pad.left_trigger) | one(2, pad.right_trigger)
+}
+
+/// Which triggers are held now: bit 0 the left, bit 1 the right.
+pub fn triggers_held() -> u32 {
+    HELD.load(Ordering::Relaxed)
+}
+
+/// Whether the trigger watch is on (`VICTORY_TRIGGER_WATCH`, not `0`): the
+/// rumble calls and the looks at the host are timed for it.
+fn watching() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_TRIGGER_WATCH").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+    });
+    *ON
+}
+
+/// What the trigger watch is told of the rumble calls and of the input
+/// thread, since it last asked.
+#[derive(Default)]
+struct Counted {
+    /// The title's rumble calls: all, those with other levels than the call
+    /// before, those with a trigger motor's level not 0.
+    calls: AtomicU64,
+    new: AtomicU64,
+    trigger_motors: AtomicU64,
+    /// Their time (ns): in all, the longest, waiting for the host's lock,
+    /// asking which pads are there, sending.
+    took: AtomicU64,
+    longest: AtomicU64,
+    waited: AtomicU64,
+    asked: AtomicU64,
+    sent: AtomicU64,
+    /// The levels of the call before, as bits.
+    levels: AtomicU64,
+    /// The input thread's looks at the host: how many, their time and the
+    /// longest (ns).
+    looks: AtomicU64,
+    looked: AtomicU64,
+    look_longest: AtomicU64,
+}
+
+static COUNTED: LazyLock<Counted> = LazyLock::new(Counted::default);
+
+/// What was counted since the last call, as a sentence's part; the counters
+/// start anew.
+pub fn watch_notes() -> String {
+    let c = &*COUNTED;
+    let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+    let ms = |ns: u64| ns as f64 / 1e6;
+    format!(
+        "{} rumble calls ({} with new levels, {} with a trigger motor on) took {:.1} ms in all, the longest {:.2} ms \
+         ({:.1} ms waiting for the input lock, {:.1} asking the pads, {:.1} sending); the input thread looked at the host \
+         {} times, {:.1} ms in all, the longest {:.2} ms",
+        take(&c.calls),
+        take(&c.new),
+        take(&c.trigger_motors),
+        ms(take(&c.took)),
+        ms(take(&c.longest)),
+        ms(take(&c.waited)),
+        ms(take(&c.asked)),
+        ms(take(&c.sent)),
+        take(&c.looks),
+        ms(take(&c.looked)),
+        ms(take(&c.look_longest)),
+    )
+}
+
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
 /// ignoring surrounding whitespace and ASCII case).
 fn parse_env_flag(value: &str) -> bool {
@@ -609,10 +693,17 @@ impl Hub {
     fn poll(&self) {
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
+            let began = watching().then(Instant::now);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse_pad(stand_in_active);
+            if let Some(began) = began {
+                let took = began.elapsed().as_nanos() as u64;
+                COUNTED.looks.fetch_add(1, Ordering::Relaxed);
+                COUNTED.looked.fetch_add(took, Ordering::Relaxed);
+                COUNTED.look_longest.fetch_max(took, Ordering::Relaxed);
+            }
             (pads, keys, mouse)
         };
         let events = self
@@ -668,6 +759,10 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let stand_in = merged(fallback(&keys), mouse);
+        // The triggers of whatever the title sees as pads, for the watch.
+        let was = HELD.load(Ordering::Relaxed);
+        let seen = pads.iter().flatten().chain((one_pad || pads.iter().all(Option::is_none)).then_some(&stand_in));
+        HELD.store(seen.fold(0, |all, pad| all | held(was, pad)), Ordering::Relaxed);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1139,23 +1234,63 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let levels @ [low, high, ..] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    let mut source = lock(&device.hub().source);
-    if one_pad {
-        // The one pad is every host pad.
-        for slot in 0..PADS {
-            if source.pad(slot).is_some() {
-                source.rumble(slot, speed(low), speed(high));
+    // For the trigger watch: the call's time, and where it went.
+    let began = watching().then(Instant::now);
+    let (mut asked, mut sent) = (Duration::ZERO, Duration::ZERO);
+    let timed = |into: &mut Duration, what: &mut dyn FnMut() -> bool| {
+        let from = began.map(|_| Instant::now());
+        let answer = what();
+        *into += from.map_or(Duration::ZERO, |from| from.elapsed());
+        answer
+    };
+    let waited;
+    {
+        let mut source = lock(&device.hub().source);
+        waited = began.map_or(Duration::ZERO, |began| began.elapsed());
+        if one_pad {
+            // The one pad is every host pad.
+            for slot in 0..PADS {
+                if timed(&mut asked, &mut || source.pad(slot).is_some()) {
+                    timed(&mut sent, &mut || {
+                        source.rumble(slot, speed(low), speed(high));
+                        true
+                    });
+                }
             }
+        } else {
+            timed(&mut sent, &mut || {
+                source.rumble(device.index, speed(low), speed(high));
+                true
+            });
         }
-    } else {
-        source.rumble(device.index, speed(low), speed(high));
+    }
+    if let Some(began) = began {
+        let c = &*COUNTED;
+        let ns = |d: Duration| d.as_nanos() as u64;
+        let took = ns(began.elapsed());
+        let bits = u64::from(levels[0].to_bits()) << 48
+            ^ u64::from(levels[1].to_bits()) << 32
+            ^ u64::from(levels[2].to_bits()) << 16
+            ^ u64::from(levels[3].to_bits());
+        c.calls.fetch_add(1, Ordering::Relaxed);
+        if c.levels.swap(bits, Ordering::Relaxed) != bits {
+            c.new.fetch_add(1, Ordering::Relaxed);
+        }
+        if levels[2] != 0.0 || levels[3] != 0.0 {
+            c.trigger_motors.fetch_add(1, Ordering::Relaxed);
+        }
+        c.took.fetch_add(took, Ordering::Relaxed);
+        c.longest.fetch_max(took, Ordering::Relaxed);
+        c.waited.fetch_add(ns(waited), Ordering::Relaxed);
+        c.asked.fetch_add(ns(asked), Ordering::Relaxed);
+        c.sent.fetch_add(ns(sent), Ordering::Relaxed);
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1346,6 +1481,16 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
+    /// Sets a host pad's two motors.
+    pub(super) fn send_rumble(slot: usize, low: u16, high: u16) {
+        let speeds = XINPUT_VIBRATION {
+            wLeftMotorSpeed: low,
+            wRightMotorSpeed: high,
+        };
+        // SAFETY: a valid vibration; an empty slot just fails.
+        unsafe { XInputSetState(slot as u32, &speeds) };
+    }
+
     /// Raw values, no dead zone: titles apply their own.
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
         let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
@@ -1464,12 +1609,7 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            send_rumble(slot, low, high);
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
@@ -1993,6 +2133,18 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    /// For the trigger watch: a trigger is held from half way down until it
+    /// is nearly let go, each by itself.
+    #[test]
+    fn a_trigger_is_held_from_half_way_until_nearly_let_go() {
+        let pad = |left_trigger, right_trigger| PadState { left_trigger, right_trigger, ..Default::default() };
+        assert_eq!(held(0, &pad(0.4, 0.0)), 0);
+        assert_eq!(held(0, &pad(0.6, 0.0)), 1);
+        assert_eq!(held(1, &pad(0.4, 0.6)), 3);
+        assert_eq!(held(3, &pad(0.2, 0.3)), 2);
+        assert_eq!(held(2, &pad(0.3, 0.1)), 0);
     }
 
     #[test]

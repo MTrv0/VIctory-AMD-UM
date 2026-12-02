@@ -10745,6 +10745,9 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Frames shown so far ([`Meter::frame`]), for `frames_shown`.
+pub(crate) static FRAMES_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
@@ -10835,6 +10838,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        FRAMES_SHOWN.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -11206,7 +11210,11 @@ mod present_status_tests {
     fn the_meter_counts_successful_presents_across_a_failure() {
         let mut meter = Meter::new();
         let hwnd = HWND::default();
+        // What the trigger watch reads counts them too (tests beside this
+        // one may count more).
+        let shown = crate::frames_shown();
         assert!(meter.record_present(hwnd, S_OK));
+        assert!(crate::frames_shown() > shown);
         assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
         assert!(!meter.record_present(hwnd, E_FAIL));
         assert!(!meter.record_present(hwnd, E_FAIL));
