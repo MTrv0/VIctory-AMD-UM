@@ -1949,6 +1949,12 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether record `words` holds a constant buffer's view whole (its
+/// address and size, another for each draw's constants).
+pub(crate) fn is_constant_record(words: [u32; 3]) -> bool {
+    words[0] == VIEW_TAG && words[2] >> KIND_SHIFT == CONSTANT
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {

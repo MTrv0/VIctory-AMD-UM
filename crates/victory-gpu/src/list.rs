@@ -596,8 +596,9 @@ fn take_host(list: &mut List) -> Option<crate::host::HostList> {
 /// ([`take_host`]): what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<(This, Detached)> = Vec::new();
-    let mut order = Vec::new();
+    // (Sized once: they grew a list at a time on the submitting thread.)
+    let mut taken: Vec<(This, Detached)> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;

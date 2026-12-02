@@ -913,6 +913,82 @@ pub(crate) fn draw_caches_log(frames: f64) {
     }
 }
 
+/// `VICTORY_TABLE_CENSUS=1` (off unless set; changes nothing): a count of
+/// the tables made afresh for draws ([`State::tables`]), by whether the
+/// list had the same table already, or one that differs from it only in
+/// its constant buffers, or neither.
+///
+/// Why: a table with a constant buffer is made afresh for every draw whose
+/// constants differ, entry by entry (a profile of 2026-12-01 has 70 % of
+/// the translating threads' time under `tables`), though its textures and
+/// buffers may be those of the list's draw before. How often they are is
+/// what a table made from an earlier one's views in one copy would go by,
+/// and is not known.
+fn table_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| table_census_asked(std::env::var("VICTORY_TABLE_CENSUS").ok().as_deref()))
+}
+
+fn table_census_asked(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+/// Since the last line: tables asked for afresh; found made in the list
+/// already; new with the views of an earlier one of the list but for its
+/// constant buffers, and no view written or picked by index; the same with
+/// such views; new altogether; the slots of the new ones; their constant
+/// buffers.
+static TABLE_CENSUS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// What a table counts as: 1 the list has it, 2 new but for its constant
+/// buffers and plain, 3 the same and not plain, 4 new.
+fn table_kind(found: bool, shape_seen: bool, plain: bool) -> usize {
+    match (found, shape_seen, plain) {
+        (true, ..) => 1,
+        (false, true, true) => 2,
+        (false, true, false) => 3,
+        (false, false, _) => 4,
+    }
+}
+
+/// For the frame-rate line: the tables' census.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn table_census_log(frames: f64) {
+    if !table_census() {
+        return;
+    }
+    let c: Vec<f64> = TABLE_CENSUS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let new = c[2] + c[3] + c[4];
+    tracing::info!(
+        "tables made afresh for draws, a census per frame (VICTORY_TABLE_CENSUS=1; nothing is changed by it): {:.0} asked for; {:.0} the list had made already; \
+         {:.0} new but for their constant buffers (the views of an earlier table of the list), with no view written or picked by index; {:.0} more so with \
+         such views; {:.0} new altogether; the new ones have {:.1} slots and {:.1} constant buffers each",
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        if new > 0.0 { c[5] / new } else { 0.0 },
+        if new > 0.0 { c[6] / new } else { 0.0 },
+    );
+}
+
+#[cfg(test)]
+mod table_census_tests {
+    /// Only `1` asks for the census; a table the list has is that whatever
+    /// else; a new one is told by its views and by whether it is plain.
+    #[test]
+    fn a_table_is_counted_by_what_the_list_had_of_it() {
+        use super::{table_census_asked, table_kind};
+        assert!(table_census_asked(Some("1")) && !table_census_asked(None) && !table_census_asked(Some("0")));
+        assert_eq!(table_kind(true, true, false), 1);
+        assert_eq!(table_kind(true, false, true), 1);
+        assert_eq!(table_kind(false, true, true), 2);
+        assert_eq!(table_kind(false, true, false), 3);
+        assert_eq!(table_kind(false, false, true), 4);
+    }
+}
+
 #[cfg(test)]
 mod srv_caches_tests {
     use super::{SrvCaches, SrvDid, SrvKey};
@@ -1039,6 +1115,9 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// The census of tables made afresh (`VICTORY_TABLE_CENSUS`): the new
+    /// ones' slots and views other than constant buffers, by a hash.
+    table_shapes: std::collections::HashSet<(u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// How many runs of dynamic slots this recording took in all (for the
     /// next one's room, `VICTORY_KEEP_ROOM`).
     dynamic_runs: usize,
@@ -1107,7 +1186,7 @@ unsafe impl Send for StateRoom {}
 static STATE_ROOMS: std::sync::Mutex<Vec<StateRoom>> = std::sync::Mutex::new(Vec::new());
 
 /// The most rooms kept, and the most entries a kept table has room for.
-const STATE_ROOMS_KEPT: usize = 48;
+const STATE_ROOMS_KEPT: usize = 128;
 const STATE_ROOM_MOST: usize = 4096;
 
 impl State {
@@ -5414,6 +5493,38 @@ impl State {
 
     /// `written`: whether the shader can write through the entry
     /// ([`TableGroup::written`]).
+    /// The census of tables made afresh ([`table_census`]): this one, of
+    /// `n` slots at `table`, whose key among the list's tables is `key`.
+    /// `unpicked`: its shader picks none of its slots by index.
+    fn table_counted(&mut self, table: u64, n: u32, group: &TableGroup, key: &(u64, u32, u64), unpicked: bool) {
+        let mut shape = RecordHash::default();
+        let mut constants = 0u64;
+        for k in 0..n {
+            // SAFETY: a descriptor slot in title memory.
+            let words = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+            if crate::descriptor::is_constant_record(words) {
+                constants += 1;
+                shape.add([2, 0, 0]);
+            } else {
+                shape.add(words);
+            }
+        }
+        for &k in &group.halves {
+            shape.add([1, k, 0]);
+        }
+        let found = self.fresh_tables.contains_key(key);
+        // (Told apart by a first seeing only for tables that are new: one
+        // found again was counted when it was made.)
+        let seen = !found && !self.table_shapes.insert((n, shape.0));
+        let kind = table_kind(found, seen, unpicked && !group.has_uav);
+        TABLE_CENSUS[0].fetch_add(1, Ordering::Relaxed);
+        TABLE_CENSUS[kind].fetch_add(1, Ordering::Relaxed);
+        if !found {
+            TABLE_CENSUS[5].fetch_add(u64::from(n), Ordering::Relaxed);
+            TABLE_CENSUS[6].fetch_add(constants, Ordering::Relaxed);
+        }
+    }
+
     /// [`readable`] for the shader-resource view of record `words`, unless
     /// this list's draws did it already and nothing it goes by has changed
     /// since (`VICTORY_DRAW_CACHES`): then only what it left for the draw
@@ -5687,6 +5798,9 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            if table_census() {
+                self.table_counted(table, n, group, &key, selected.is_empty());
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             let part = self.part;

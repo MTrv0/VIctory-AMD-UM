@@ -163,6 +163,16 @@ if ($Safe) {
     #   stale, black or missing where it was not, take this one out first.
     # To go back: -More @{VICTORY_KEEP_ROOM='0'; VICTORY_PRESIZE='0'; VICTORY_DRAW_CACHES='0'}
     $settings.VICTORY_KEEP_ROOM = '1'; $settings.VICTORY_PRESIZE = '1'; $settings.VICTORY_DRAW_CACHES = '1'
+    # Two more, by the run "tables" of 2026-12-01 (four switches on and off each by itself in
+    # turns of 20 s, 35 phases standing in a street at 8,500-9,700 draws, fitted with the draws):
+    # - A list holds what its tables show, one reference a resource, in place of every slot of
+    #   every table taking its own (and retiring the one before): 1.1 ms a frame less (standard
+    #   error 0.4). Its slots are made null before they are given back. It ran so, in turns, in two
+    #   runs of 15 and 17 minutes with no lost device; if one is lost, take this out first.
+    # - Whether anything new was written in a range is answered by an index of 1 MiB blocks: 0.7 ms
+    #   (0.4), and 0.9 measured twice before; the same answers by test.
+    # To go back: -More @{VICTORY_LIST_HOLDS='0'; VICTORY_NOTE_BLOCKS='0'}
+    $settings.VICTORY_LIST_HOLDS = '1'; $settings.VICTORY_NOTE_BLOCKS = '1'
     # The threads a frame goes through one priority step higher: the submitting thread at
     # "highest", the threads that land, send, settle and translate lists above normal. Measured
     # 2026-11-29 (run cpu1, 51 pairs of 20 s phases, standing in a live street, 4,900 draws):

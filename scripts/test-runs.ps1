@@ -547,13 +547,26 @@ $runs = @(
     # -2.1 ms a frame (give or take 0.4), the median -2.4, the slowest tenth -2.0. But the run's
     # level with the three on (51.7 ms at 8,700 draws with the guard off) is that of "room" with
     # none of them (51.3): runs differ by more than the three give, so their sum is not shown yet.
-    # "four": all four on and off, each by itself, in turns of 20 s (sixteen combinations): every
-    # phase tells of all four at once, and their sum is the gain of having them all.
-    @{ Name = 'four'; Minutes = 13; Extra = $true
-       More = @{ VICTORY_AB = '20,VICTORY_KEEP_ROOM,VICTORY_PRESIZE,VICTORY_DRAW_CACHES,VICTORY_PORT_GUARD'; VICTORY_FRAME_SERIES = '120' }
-       About = 'The four shortcuts of this evening, each on and off by itself every 20 s, so that one run says what each gives and what all give together.'
+    # "four" was NOT RUN (the user: "why are we doing so many tests"); the three are play.ps1's since.
+    # "tables" (2026-12-01, the one run of the round on table building): a profile has 70 % of the
+    # translating threads' time under the making of draws' tables, in some ten pieces of 2-7 %, and
+    # the tree had switches for the largest that were never taken up, each within a run's noise by
+    # itself. Here four flip, each by itself, in turns of 20 s (sixteen combinations, 5 min 20 s a
+    # round), over play.ps1's settings:
+    # - VICTORY_LIST_HOLDS: a list holds what its tables show, not every slot (7 % in the profile);
+    # - VICTORY_LIST_VIEWS_OWNED: a recording's views stay with it when its thread turns away;
+    # - VICTORY_NOTE_BLOCKS: unchanged ranges looked up by blocks (0.9 ms, twice measured);
+    # - VICTORY_PORT_GUARD: the guards' lock shared (-2.1 ms in "guard").
+    # And VICTORY_TABLE_CENSUS counts how many new tables differ from an earlier one of their list
+    # only in their constant buffers: what making a table in one copy would go by (not built).
+    # Read: the phases fitted as base + draws + four switches (the street's phases only); the line
+    # "tables made afresh for draws, a census"; the translators' costs line; errors.
+    @{ Name = 'tables'; Minutes = 14; Extra = $true
+       More = @{ VICTORY_AB = '20,VICTORY_LIST_HOLDS,VICTORY_LIST_VIEWS_OWNED,VICTORY_NOTE_BLOCKS,VICTORY_PORT_GUARD'
+                 VICTORY_TABLE_CENSUS = '1'; VICTORY_FRAME_SERIES = '120' }
+       About = 'One run for four shortcuts in how our layer prepares each draw (two of them about the tables of textures a draw reads), each on and off by itself every 20 s, and a count beside them that changes nothing. This is the only run of this round.'
        Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street as in "floor" for at least 11 minutes by the clock from when you stand there (two full rounds of the sixteen combinations).'
-       Look = 'Anything wrong in the picture (reflections in stale squares on puddles or wheels, textures trailing, black or old)? With the time by the clock.' }
+       Look = 'Anything wrong in the picture that comes and goes (reflections in stale squares on puddles or wheels, textures trailing, black, old or missing)? With the time by the clock.' }
     # ONE RUN for memory (-Run remem): three settings that were in the tree and never run, each
     # read on a memory line of its own (the windows, the staging of textures, "the rest"), so one
     # run says what each gave. No code is new in it. Compare with reall-warm.log.

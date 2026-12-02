@@ -2747,7 +2747,7 @@ static ROOMS: Mutex<Vec<Room>> = Mutex::new(Vec::new());
 /// The most rooms kept, and the most elements a kept collection has room
 /// for (a recording that needed more leaves this much: at most a few
 /// hundred KB a room).
-const ROOMS_KEPT: usize = 48;
+const ROOMS_KEPT: usize = 128;
 const ROOM_MOST: usize = 4096;
 
 /// Since the start: rooms a list took up, rooms left by a reset, of those
@@ -8982,6 +8982,7 @@ fn split_line(frames: f64) {
     aside::log(frames);
     crate::draw::cut_tables_log(frames);
     crate::draw::draw_caches_log(frames);
+    crate::draw::table_census_log(frames);
     rooms_line();
 }
 
