@@ -4405,6 +4405,18 @@ impl HostHeap {
         }
     }
 
+    /// Whether host slot `index` is made from the record `words` and
+    /// nothing has unmade it since ([`HostHeap::mirror`]'s own quick look,
+    /// one load): what a list that handled this record at this slot asks
+    /// before it leaves it alone (`crate::draw`, `VICTORY_DRAW_CACHES`).
+    pub(crate) fn is_quick_made(&self, index: u32, words: [u32; 3]) -> bool {
+        if index >= self.count || words[0] != VIEW_TAG || !quick_mirror() {
+            return false;
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
     /// Whether slot `index` is backed by a made host descriptor (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {

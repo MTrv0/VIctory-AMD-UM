@@ -16,6 +16,13 @@ fn skip_cpu_check(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// Whether `VICTORY_FSR_PC`'s value asks for the PC's FSR without the 4K
+/// frontend: `1` only.
+#[cfg(any(windows, test))]
+fn fsr_pc_asked(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
 #[cfg(any(windows, test))]
 fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
     if has_avx2 || skip_cpu_check(skip_env) {
@@ -88,6 +95,21 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // `VICTORY_FSR_PC=1` (play.ps1 -FsrPC; off unless set): the PC's FSR
+        // takes the title's own upscaling calls at the title's own sizes, on
+        // either console profile, with nothing of the title swapped. It is
+        // what makes the Series S profile's picture whole (1280x720 brought
+        // to 1920x1080): there the console's FSR pipelines are refused and
+        // the title fell back to a path that drew wrong. As another fork
+        // (README, credits) starts the Series S profile.
+        if fsr_pc_asked(std::env::var("VICTORY_FSR_PC").ok().as_deref()) {
+            let dir = cfg.fidelityfx_dir.as_deref().context(
+                "VICTORY_FSR_PC=1 requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -644,6 +666,13 @@ impl LoaderLock {
 #[cfg(test)]
 mod absent_tests {
     use super::absent_title_dlls;
+
+    /// What `play.ps1 -FsrPC` sets turns the PC's FSR on; nothing else does.
+    #[test]
+    fn the_pc_fsr_is_asked_for_with_1_only() {
+        assert!(super::fsr_pc_asked(Some("1")) && super::fsr_pc_asked(Some("1 ")));
+        assert!(!super::fsr_pc_asked(None) && !super::fsr_pc_asked(Some("0")) && !super::fsr_pc_asked(Some("")));
+    }
 
     #[test]
     fn title_dlls_missing_from_the_folder_are_named_once() {

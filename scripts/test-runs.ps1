@@ -462,6 +462,98 @@ $runs = @(
        About = 'The fix for the freeze at a shot: the effect''s first drawing on this PC is prepared at full speed while the frame waits for it. The effects of your earlier shots are prepared already, so this run must show NEW ones.'
        Do = 'Load your save and wait until the picture is whole. Stand 20 s touching no trigger. Then use weapons and targets you did NOT use in the runs before: another gun, shots at a car (glass, tyres, the tank), at water, at a wall close by, an explosive if you have one; aim for a few seconds before some of the shots. Then walk 20 s touching no trigger and close the game.'
        Look = 'At the FIRST shot of each new kind: a freeze as before, a short hitch, or nothing? Was any effect missing at a first shot (no flash, no smoke, no sparks)?' }
+    # From the reading of another fork (jaxe, 2026-12-01; target\agents-1201\jaxe). Two runs.
+    # "jaxeset": three settings that fork ships and ours has had off or never run, together in ONE
+    # run (not an A/B: the first cannot be changed in a run), and a count that changes nothing:
+    # - windows of title memory in card memory the CPU writes (1,024 MB while the card is under 90 %
+    #   full): no copy of them in the PC's memory. Dropped here on 2026-11-26 at 4,096 MB / 97 %
+    #   with the card 86 % full (black pop-in); the card is at 8.2 of 15.4 GB now.
+    # - the title two presents ahead of our thread (with room for 128 submissions in the line).
+    # - 16 parts of a submission prepared together where there were 8.
+    # - VICTORY_PORT_CENSUS: of the title buffers and windows that get a host copy, how many are one
+    #   stretch of a section and could be used in place (that fork's PORT_ALL), on the line
+    #   "renderer port 1, a census". Decides whether PORT_ALL is worth building.
+    # Compare with floor.log (the same street, standing then walking).
+    @{ Name = 'jaxeset'; Minutes = 6; Extra = $true
+       More = @{ VICTORY_WINDOWS_BAR_MB = '1024'; VICTORY_WINDOWS_BAR_PCT = '90'
+                 VICTORY_SUBMIT_FRAMES = '2'; VICTORY_SUBMIT_DEPTH = '128'; VICTORY_JOIN_PARTS = '16'
+                 VICTORY_PORT_CENSUS = '1'; VICTORY_FRAME_SERIES = '120' }
+       About = 'Three settings another build of this project plays with and ours never did, all at once: some of our copies of the game''s memory go to the graphics card''s memory (less of the PC''s RAM used), the game may get two frames ahead of our layer, and more of a frame''s work is prepared together. The picture should be the same. A count is taken beside it that changes nothing.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street as in "floor" for 4 minutes, then walk or drive and turn the camera for 2.'
+       Look = 'Black or late textures (where and when by the clock)? Does it feel faster, slower, more or less even than usual? Any new delay between the stick and the picture?' }
+    # "seriess": the Series S profile with the PC's FSR taking the title's upscaling (play.ps1
+    # -SeriesS -FsrPC; VICTORY_FSR_PC is new here). A LOWER PICTURE on purpose: 1280x720 drawn and
+    # brought to 1920x1080, the Series S detail levels. It is what that fork starts by default, and
+    # where its users' 30 frames a second come from. Our -SeriesS without it drew wrong (the
+    # console's FSR pipelines are refused). Its first start translates and makes everything anew.
+    @{ Name = 'seriess'; Minutes = 6; Extra = $true; SeriesS = $true; FsrPC = $true
+       More = @{ VICTORY_FRAME_SERIES = '120' }
+       About = 'The game started as on the smaller console: it draws 1280x720 and AMD''s upscaler brings that to 1920x1080, with the smaller console''s detail. The picture is LOWER than usual on purpose; this run is to see how much faster it is and whether the picture is whole. Its first start takes minutes longer (everything is prepared anew) and has hitches as things are first drawn.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street as in "floor" for 3 minutes, then walk or drive for 3.'
+       Look = 'Is the picture whole (no wrong colours, no missing parts, the menus right)? How much softer or lower in detail than usual? How does the speed feel?' }
+    # "caches" (2026-12-01, after that fork's per-list caches): VICTORY_DRAW_CACHES, on and off in
+    # turns of 30 s. A list keeps which shader-resource table entries its draws handled, and what a
+    # list's draws made ready for reading stays ready while the list only reads (a texture's first
+    # use in a list, in a read state, no longer undoes it). Off is the code as it was. A missed
+    # case would show as a texture stale, missing or wrong in the "on" stretches only.
+    # Read: the "A/B phase" lines (median, p90 by draws), "shader-resource table entries per frame
+    # with the lists' records" (how many were left alone), the translators' costs line (the longest
+    # list, the waits for the placed-textures lock), "preparing" on the frame line.
+    @{ Name = 'caches'; Minutes = 8; Extra = $true
+       More = @{ VICTORY_AB = '30,VICTORY_DRAW_CACHES'; VICTORY_FRAME_SERIES = '120' }
+       About = 'A shortcut in how our layer goes through the game''s drawing commands: what it prepared for one draw it does not prepare again for the next draws of the same batch. It is on for 30 s and off for 30 s in turns. The picture should be the same in both.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street as in "floor" for 5 minutes, then walk or drive and turn the camera for 3.'
+       Look = 'Anything wrong in the picture that comes and goes every 30 s (a texture black, old, flickering, a surface missing)? With the time by the clock if so.' }
+    # RUN ON 2026-12-01 ("caches", standing; the user: the picture clean): three in four entries
+    # left alone, the median 1.8 ms lower in five pairs of five, the slowest tenth 3.3. "caches2":
+    # the same in turns while MOVING (what a default needs), and beside it the sampling profiler
+    # from the third minute to the eighth (every 10 ms, the 28 busiest threads, our functions by
+    # name): where a translating thread's time goes, before more of that fork's caches are ported
+    # on a guess. The profiler costs the same in both kinds of stretch.
+    @{ Name = 'caches2'; Minutes = 9; Extra = $true
+       More = @{ VICTORY_AB = '30,VICTORY_DRAW_CACHES'; VICTORY_FRAME_SERIES = '120'
+                 VICTORY_PROFILE = ('120,480,10,' + (Join-Path (Split-Path $PSScriptRoot) 'target\runs\caches2.profile')) }
+       About = 'The shortcut of the run before, on and off every 30 s again, this time while you move; and a measurement beside it of where our layer''s time goes (it slows the game a little, the same all the time).'
+       Do = 'Load your save and wait until the picture is whole. Then WALK AND DRIVE through busy streets for the whole run, turning the camera; keep going for at least 8 minutes by the clock before you close the game (the measurement is written at the eighth minute).'
+       Look = 'Anything wrong in the picture that comes and goes every 30 s (a texture black, old, flickering, a surface missing)? With the time by the clock if so.' }
+    # RUN ON 2026-12-01 ("caches2"): the caches give nothing that shows while moving. Its profile:
+    # the translating threads spend 13.5 % of their working time in the allocator and the
+    # submitting thread 14 %, growing per-list collections from nothing in every list. "room":
+    # VICTORY_KEEP_ROOM (new: a list's steps and tables, and a recording's tables, in memory handed
+    # on from the list before) and VICTORY_PRESIZE (in the tree, never run: what a submission's
+    # steps do, and a range of the write watch's journal, sized once), each on and off in turns of
+    # 20 s: four combinations. Nothing is done differently with either; only where memory comes from.
+    # Read: the "A/B phase" lines by combination at like draws; "lists' steps and tables in memory
+    # handed on" (taken up against left: do the rooms go round); "preparing"; the longest list.
+    @{ Name = 'room'; Minutes = 9; Extra = $true
+       More = @{ VICTORY_AB = '20,VICTORY_KEEP_ROOM,VICTORY_PRESIZE'; VICTORY_FRAME_SERIES = '120' }
+       About = 'Two changes in how our layer gets its working memory for each batch of drawing commands (it reuses what the batch before used, in place of asking for it piece by piece), on and off in turns of 20 s. The picture cannot change by them.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street as in "floor" for the whole 9 minutes.'
+       Look = 'Nothing should look different. Anything wrong all the same, with the time by the clock.' }
+    # RUN ON 2026-12-01 ("room"; the last five minutes in the street, 18 phases at 8,500-9,200 draws,
+    # fitted with the draws): VICTORY_KEEP_ROOM -1.1 ms a frame, VICTORY_PRESIZE -0.8 to -1.1, each
+    # give or take 0.6; the slowest tenth -1.4 and -1.7. "guard": the profile's next item, the
+    # guards' lock the submitting thread waits for 12 % of its time: VICTORY_PORT_GUARD (the lock
+    # shared by faults and refreshes; one of the eleven behind -Fast) on and off in turns of 20 s,
+    # with the three of this evening on all the time (the caches, the room, the presizing), which
+    # are so run together for the first time.
+    @{ Name = 'guard'; Minutes = 8; Extra = $true
+       More = @{ VICTORY_AB = '20,VICTORY_PORT_GUARD'; VICTORY_KEEP_ROOM = '1'; VICTORY_PRESIZE = '1'
+                 VICTORY_DRAW_CACHES = '1'; VICTORY_FRAME_SERIES = '120' }
+       About = 'This evening''s three shortcuts all on together for the whole run, and beside them one older setting on and off in turns of 20 s: how our layer''s threads share one lock while they bring the game''s memory up to date.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street as in "floor" for 6 minutes, then walk or drive for 2.'
+       Look = 'Anything wrong in the picture, all the time or coming and going every 20 s (reflections in stale squares on puddles or wheels, textures trailing, a texture black or old)? With the time by the clock.' }
+    # RUN ON 2026-12-01 ("guard", 24 phases in the street, fitted with the draws): VICTORY_PORT_GUARD
+    # -2.1 ms a frame (give or take 0.4), the median -2.4, the slowest tenth -2.0. But the run's
+    # level with the three on (51.7 ms at 8,700 draws with the guard off) is that of "room" with
+    # none of them (51.3): runs differ by more than the three give, so their sum is not shown yet.
+    # "four": all four on and off, each by itself, in turns of 20 s (sixteen combinations): every
+    # phase tells of all four at once, and their sum is the gain of having them all.
+    @{ Name = 'four'; Minutes = 13; Extra = $true
+       More = @{ VICTORY_AB = '20,VICTORY_KEEP_ROOM,VICTORY_PRESIZE,VICTORY_DRAW_CACHES,VICTORY_PORT_GUARD'; VICTORY_FRAME_SERIES = '120' }
+       About = 'The four shortcuts of this evening, each on and off by itself every 20 s, so that one run says what each gives and what all give together.'
+       Do = 'Load your save, wait until the picture is whole, then STAND STILL in the same busy street as in "floor" for at least 11 minutes by the clock from when you stand there (two full rounds of the sixteen combinations).'
+       Look = 'Anything wrong in the picture (reflections in stale squares on puddles or wheels, textures trailing, black or old)? With the time by the clock.' }
     # ONE RUN for memory (-Run remem): three settings that were in the tree and never run, each
     # read on a memory line of its own (the windows, the staging of textures, "the rest"), so one
     # run says what each gave. No code is new in it. Compare with reall-warm.log.
@@ -580,7 +672,7 @@ if ($List) {
         $set = if ($r.More.Count) { ($r.More.Keys | Sort-Object | ForEach-Object { "$_=$($r.More[$_])" }) -join ' ' } else { '(nothing set)' }
         $kind = if ($r.Gate) { 'GATE ' } elseif ($r.Next) { 'next ' } elseif ($r.Extra) { 'extra' } else { 'trial' }
         $time = if ($r.Minutes) { "$($r.Minutes) min" } else { 'as long as it takes' }
-        $flag = if ($r.FrameGen) { ' -FrameGen' } elseif ($r.RayTracing) { ' -RayTracing' } else { '' }
+        $flag = if ($r.FrameGen) { ' -FrameGen' } elseif ($r.RayTracing) { ' -RayTracing' } elseif ($r.SeriesS) { ' -SeriesS -FsrPC' } else { '' }
         "{0,-10} {1}  {2,-19} {3}{4}" -f $r.Name, $kind, $time, $set, $flag
         "           $($r.About)"
     }
@@ -619,7 +711,7 @@ foreach ($r in $runs | Where-Object { $_.Name -in $wanted }) {
     Write-Host ("=== {0} ({1}) ===" -f $r.Name, $(if ($r.Gate) { 'gate' } else { 'trial' })) -ForegroundColor Cyan
     Write-Host $r.About
     $set = if ($r.More.Count) { ($r.More.Keys | Sort-Object | ForEach-Object { "$_=$($r.More[$_])" }) -join ' ' } else { '(nothing set)' }
-    Write-Host "Settings: $set$(if ($r.FrameGen) { ' -FrameGen' })$(if ($r.RayTracing) { ' -RayTracing' })"
+    Write-Host "Settings: $set$(if ($r.FrameGen) { ' -FrameGen' })$(if ($r.RayTracing) { ' -RayTracing' })$(if ($r.SeriesS) { ' -SeriesS' })$(if ($r.FsrPC) { ' -FsrPC' })"
     Write-Host "Do:       $($r.Do)"
     Write-Host "Look at:  $($r.Look)"
     Write-Host ("Time:     {0}" -f $(if ($r.Minutes) { "about $($r.Minutes) minutes, then close the game by its window" } else { 'as long as it takes, then close the game by its window' }))
@@ -631,7 +723,7 @@ foreach ($r in $runs | Where-Object { $_.Name -in $wanted }) {
     $log = Join-Path $Out "$($r.Name).log"
     $writer = New-Object System.IO.StreamWriter($log, $false, (New-Object System.Text.UTF8Encoding($false)))
     $began = Get-Date
-    $writer.WriteLine("# run $($r.Name); settings: $set$(if ($r.FrameGen) { ' -FrameGen' })$(if ($r.RayTracing) { ' -RayTracing' }); build $Build of $built; branch $branch at $commit with $changed files changed; started $($began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
+    $writer.WriteLine("# run $($r.Name); settings: $set$(if ($r.FrameGen) { ' -FrameGen' })$(if ($r.RayTracing) { ' -RayTracing' })$(if ($r.SeriesS) { ' -SeriesS' })$(if ($r.FsrPC) { ' -FsrPC' }); build $Build of $built; branch $branch at $commit with $changed files changed; started $($began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))")
     # (`{out}` in a setting: the folder of the logs. A folder named there is made.)
     $more = @{}
     foreach ($k in $r.More.Keys) { $more[$k] = $r.More[$k].Replace('{out}', $Out) }
@@ -647,6 +739,8 @@ foreach ($r in $runs | Where-Object { $_.Name -in $wanted }) {
     }
     if ($r.FrameGen) { $switches.FrameGen = $true }
     if ($r.RayTracing) { $switches.RayTracing = $true }
+    if ($r.SeriesS) { $switches.SeriesS = $true }
+    if ($r.FsrPC) { $switches.FsrPC = $true }
     try {
         # Every line of the layer as it wrote it: one record a line, without the console's wrapping
         # and colour codes (what `Tee-Object` kept), in UTF-8.

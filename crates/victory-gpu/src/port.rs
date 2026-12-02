@@ -321,9 +321,128 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
     }
 }
 
+/// `VICTORY_PORT_CENSUS=1`: a count, changing nothing, of the title buffers
+/// and windows that get a host copy and lie outside what the port takes
+/// (at or over 4 GiB): how many, and how many bytes, are one stretch of a
+/// section and so could be used in place if the port took all of the
+/// title's memory (another fork's `PORT_ALL`), and how many are not, by
+/// why. Unset: nothing is counted.
+fn census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| census_asked(std::env::var("VICTORY_PORT_CENSUS").ok().as_deref()))
+}
+
+fn census_asked(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+/// The census's sizes: under 64 KiB, under 1 MiB, under 16 MiB, the rest.
+const CENSUS_SIZES: [u64; 3] = [64 << 10, 1 << 20, 16 << 20];
+
+/// Counts and bytes since the start, by kind (buffer, window), by verdict
+/// (one stretch that a region could hold; a run of one section the region
+/// rules refuse; views from more than one place; holes; no view) and by
+/// size ([`CENSUS_SIZES`]).
+static CENSUS: [AtomicU64; 2 * 5 * 4 * 2] = [const { AtomicU64::new(0) }; 2 * 5 * 4 * 2];
+
+/// The stretches the census found, by their first address: what regions
+/// would be opened, and how many bytes they would hold in the PC's memory.
+static CENSUS_STRETCHES: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The census's verdict on `[start, start + len)` with what `cover` and
+/// `stretch` say of its 64 KiB-aligned range: 0 a region could hold it
+/// (with the region's first address and bytes), 1 one run of a section
+/// that [`open_region`]'s rules refuse, 2 scattered, 3 holes, 4 no view.
+fn census_verdict(at: u64, end: u64, cover: &crate::inplace::Cover, stretch: Option<(usize, usize, usize, u64)>) -> (usize, Option<(u64, u64)>) {
+    use crate::inplace::Cover;
+    match cover {
+        Cover::None => (4, None),
+        Cover::Holes => (3, None),
+        Cover::Scattered => (2, None),
+        Cover::Run(..) => {
+            let Some((first, bytes, _, offset)) = stretch else {
+                return (1, None);
+            };
+            // As `open_region`, without its line at 4 GiB.
+            let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
+            if bytes > MOST {
+                offset += at.saturating_sub(first);
+                (first, bytes) = (at, end - at);
+            }
+            if bytes > MOST || first > at || first + bytes < end || offset % K64 != 0 {
+                (1, None)
+            } else {
+                (0, Some((first, bytes)))
+            }
+        }
+    }
+}
+
+/// A title buffer or window of `[start, start + len)` is about to get a
+/// host copy: counted with [`census_on`]. Memory the port takes already
+/// is not counted (it was tried and refused, which [`log`] says).
+pub(crate) fn census(start: u64, len: u64, window: bool) {
+    if !census_on() || len == 0 || wanted(start, len) {
+        return;
+    }
+    let Some(stop) = start.checked_add(len) else {
+        return;
+    };
+    let at = start & !(K64 - 1);
+    let end = stop.next_multiple_of(K64);
+    let cover = cover(at as usize, (end - at) as usize);
+    let stretch = matches!(cover, crate::inplace::Cover::Run(..)).then(|| stretch(at as usize, (end - at) as usize)).flatten();
+    let (verdict, region) = census_verdict(at, end, &cover, stretch);
+    let size = CENSUS_SIZES.iter().position(|&most| len < most).unwrap_or(CENSUS_SIZES.len());
+    let i = ((usize::from(window) * 5 + verdict) * 4 + size) * 2;
+    CENSUS[i].fetch_add(1, Ordering::Relaxed);
+    CENSUS[i + 1].fetch_add(len, Ordering::Relaxed);
+    if let Some((first, bytes)) = region {
+        let mut stretches = CENSUS_STRETCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let held = stretches.entry(first).or_insert(0);
+        *held = (*held).max(bytes);
+    }
+}
+
+/// The census's line: every count since the start.
+fn census_line() {
+    if !census_on() {
+        return;
+    }
+    let c: Vec<u64> = CENSUS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let cell = |window: usize, verdict: usize| -> String {
+        let at = (window * 5 + verdict) * 4 * 2;
+        let (n, bytes) = (0..4).fold((0, 0), |(n, b), size| (n + c[at + size * 2], b + c[at + size * 2 + 1]));
+        let sizes: Vec<String> = (0..4).map(|size| format!("{}/{}", c[at + size * 2], c[at + size * 2 + 1] >> 20)).collect();
+        format!("{n} ({} MB; by size {})", bytes >> 20, sizes.join(" "))
+    };
+    let (regions, held) = {
+        let stretches = CENSUS_STRETCHES.lock().unwrap_or_else(|e| e.into_inner());
+        (stretches.len(), stretches.values().sum::<u64>())
+    };
+    tracing::info!(
+        "renderer port 1, a census (VICTORY_PORT_CENSUS=1; nothing is changed by it): host copies made since the start of title memory at or over 4 GiB, \
+         each as count (MB; by size under 64 KiB, under 1 MiB, under 16 MiB, larger as count/MB). BUFFERS: one stretch of a section, could be in place {}; \
+         one section but not a region {}; from more than one place {}; with holes {}; no view {}. WINDOWS: could be in place {}; not a region {}; \
+         from more than one place {}; with holes {}; no view {}. The stretches they lie in: {regions} regions, {} MB that would be held in the PC's memory",
+        cell(0, 0),
+        cell(0, 1),
+        cell(0, 2),
+        cell(0, 3),
+        cell(0, 4),
+        cell(1, 0),
+        cell(1, 1),
+        cell(1, 2),
+        cell(1, 3),
+        cell(1, 4),
+        held >> 20,
+    );
+}
+
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    census_line();
     if !on() {
         return;
     }
@@ -347,6 +466,43 @@ pub(crate) fn log(frames: f64) {
         s[6],
         s[7],
     );
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+    use crate::inplace::Cover;
+
+    /// Only `1` turns the census on (what the run `jaxeset` sets).
+    #[test]
+    fn the_census_is_asked_for_with_1_only() {
+        assert!(census_asked(Some("1")) && census_asked(Some(" 1 ")));
+        assert!(!census_asked(None) && !census_asked(Some("0")) && !census_asked(Some("")) && !census_asked(Some("on")));
+    }
+
+    /// A run of one section whose stretch holds the range is a region; a
+    /// stretch over the most of a region is cut to the range itself; an
+    /// offset off the 64 KiB grid, or anything but a run, is not one.
+    #[test]
+    fn the_verdict_follows_the_rules_a_region_is_opened_by() {
+        let (at, end) = (0x1_4000_0000u64, 0x1_4004_0000u64);
+        let run = Cover::Run(7, 0x20000);
+        let whole = Some((0x1_3000_0000usize, 0x2000_0000usize, 7usize, 0x1_0000u64));
+        assert_eq!(census_verdict(at, end, &run, whole), (0, Some((0x1_3000_0000, 0x2000_0000))));
+        // Larger than a region may be: the range alone.
+        let long = Some((0x1_0000_0000usize, 0x8000_0000usize, 7usize, 0u64));
+        assert_eq!(census_verdict(at, end, &run, long), (0, Some((at, end - at))));
+        // The stretch's offset is not on the grid.
+        let off = Some((0x1_3000_0000usize, 0x2000_0000usize, 7usize, 0x1000u64));
+        assert_eq!(census_verdict(at, end, &run, off).0, 1);
+        // The stretch does not hold the range's end.
+        let short = Some((0x1_3000_0000usize, 0x1000_0000usize, 7usize, 0u64));
+        assert_eq!(census_verdict(at, end, &run, short).0, 1);
+        assert_eq!(census_verdict(at, end, &run, None).0, 1);
+        assert_eq!(census_verdict(at, end, &Cover::Scattered, None), (2, None));
+        assert_eq!(census_verdict(at, end, &Cover::Holes, None), (3, None));
+        assert_eq!(census_verdict(at, end, &Cover::None, None), (4, None));
+    }
 }
 
 #[cfg(test)]

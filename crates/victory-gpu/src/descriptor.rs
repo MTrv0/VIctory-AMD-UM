@@ -1451,6 +1451,7 @@ impl Views {
         }
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        RETIRED.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.free.push(i);
     }
 
@@ -1913,10 +1914,24 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        RETIRED.fetch_add(1, std::sync::atomic::Ordering::Release);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
     }
+}
+
+/// How many times a table entry's view went stale (its generation moved on:
+/// [`forget`], `free_ownerless`).
+static RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Another number whenever some record's view may have gone stale: record
+/// words found alive at one number name the same live view while it stays
+/// (the views records hold whole never go stale). For what a list keeps of
+/// the records it handled (`crate::draw`, `VICTORY_DRAW_CACHES`), without
+/// the views' lock.
+pub(crate) fn retired() -> u64 {
+    RETIRED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The view the record words `i` and `generation` name: the one they hold

@@ -60,6 +60,24 @@ launcher; about an hour for 83,579 pipelines on 8 cores, once for a build and
 a driver (see "The warm-up before the start"). The pad's rumble calls were
 timed too and cost nothing.
 
+**2026-12-01: from a reading of eikkapine's "jaxe", and a profile.** That fork
+runs well for many people mostly by what its launcher starts: the Series S
+profile (1280x720 drawn, brought to 1080p by the PC's FSR), a lock at 30 frames
+a second, and every pipeline on record made before each start. On this PC the
+Series S profile gives no frame at all (the title sends the same draws and one
+thread of ours sets the frame: 50.3 ms against 48.8, with the card at 22 ms
+busy for 29 and 5.6 GB of its memory used for 8.2); `play.ps1 -SeriesS -FsrPC`
+is there for PCs short of memory (the PC's FSR takes the title's own upscaling,
+which makes that profile's picture whole). Of its code, a list's record of the
+table entries its draws handled was written here (`VICTORY_DRAW_CACHES`). A
+profile of our own threads then named what the reading had not: 13.5 % of the
+translating threads' time and 14 % of the submitting thread's in the allocator
+(`VICTORY_KEEP_ROOM`, `VICTORY_PRESIZE`), and the submitting thread waiting an
+eighth of its time for the guards' lock (`VICTORY_PORT_GUARD`, with `-Fast`:
+2.1 ms a frame). `play.ps1` sets the first three: about 1 to 2 ms a frame each
+standing in a street at 8,000-9,000 draws, each measured on and off in turns
+within a run; their sum together is not measured.
+
 **2026-11-30/12-01: from a reading of astrongaimodel's "VIctory Native".** Most
 of what that line names was here already; eight things were ported, each off
 unless set, and run. One gave a gain here (unchanged ranges looked up by 1 MiB
@@ -476,6 +494,11 @@ is read.
 | `VICTORY_FRAME_SERIES=1` | Diagnostics build. Every counter of the five-second lines read at each present; every 240 frames (or the number given, from 30) one line: how many frames were long, after how many frames the next long one came, how a frame's time goes with the next one's (-1: long and short in turn), which times and counts differ between the long frames and the rest, every frame's time, and the same for the title's own frame beginnings and present calls |
 | `VICTORY_PIPELINE_URGENT=0` | On unless `0`. A pipeline worker making a pipeline that a draw waits for runs at normal priority until it is made, in place of the workers' lowest (2026-12-01: a shot's first drawing waited 505 ms for 13 pipelines; with it a single compile of about a second still held a frame, so it shortens the wait and does not remove it) |
 | `VICTORY_TRIGGER_WATCH=<file>` | Every build; off unless set (`1`: `trigger-watch.txt`). A line for every press of a pad's trigger: how long each was held, the frames' times at rest before, with the left alone, the right alone, both, and after, each long frame with the pull before it, and the rumble calls' time; the stacks of the busiest threads by what was held (and while a frame is overdue) in the file. It stops 28 threads for a moment every 10 ms while a trigger is held |
+| `VICTORY_DRAW_CACHES=0` | Set to `1` by `play.ps1`; off in the code unless `1`. A list keeps which shader-resource table entries its draws handled (the slot's descriptor made from the same record, what it shows brought up to date) and leaves them alone for its next draws, and what a list's draws made ready for reading stays ready when another texture is first read in the list. 2026-12-01: three in four entries left alone; the median 1.8 ms lower standing (five pairs of five), nothing that shows moving; the picture clean in that run. A texture stale, black or missing where it was not: set this to `0` first |
+| `VICTORY_KEEP_ROOM=0` | Set to `1` by `play.ps1`; off in the code unless `1`. The steps and tables a host list fills, and the tables of a recording, are handed on emptied from the one before (pools of 48) in place of growing from nothing in every list. About 1.1 ms a frame (give or take 0.6; 2026-12-01). Nothing is done differently with it |
+| `VICTORY_PRESIZE=0` | Set to `1` by `play.ps1`; off in the code unless `1`. What a submission's steps do, and a range of the write watch's journal, are sized once in place of growing an element at a time. About 1 ms a frame (give or take 0.6; 2026-12-01) |
+| `VICTORY_FSR_PC=1` | `play.ps1 -FsrPC`; off unless set. The PC's FidelityFX takes the title's own upscaling calls at the title's own sizes, on either console profile (not with `VICTORY_FSR_4K`). With `-SeriesS`: 1280x720 brought to 1920x1080, a lower picture than the default; here it gave no frame (2026-12-01) |
+| `VICTORY_PORT_CENSUS=1` | Off unless set; changes nothing. One line counting the title buffers and windows at or over 4 GiB that get a host copy: how many are one stretch of a section and could be used in place if renderer port 1 took all title memory. 2026-12-01: 149 of 4,884 windows, so that was not built |
 | `VICTORY_FLIGHTS_AHEAD=<n>` | Off unless set. A submission is prepared only when at most n earlier ones are still on the card or being copied back. At 4 the frames are even and 8 ms longer (54 ms where the mean was 46); at 10 and more it does next to nothing. Kept for measuring; the floor above is what `play.ps1` uses |
 | `VICTORY_NOTE_BLOCKS=1` | Off unless set. Whether anything new was written in a range is answered by an index of 1 MiB blocks before the notes are walked: the looks cost 0.8-0.9 ms a frame on the submitting thread where they cost 1.7, twice measured (2026-11-30), with the same answers by test. Not a default yet |
 | `VICTORY_DESC_BATCH=1`, `VICTORY_DESC_NULLS=1` | Off unless set. Descriptors written into the card's heap in bursts of up to 32 (18-26 ns a write on an RX 9070 XT against 148-155), and null descriptors copied from ones made once. Both work; the thread that writes them took as long per slot either way in two runs: no gain shown here |
@@ -869,6 +892,11 @@ here.
   textures picked by index, GPU-read-only memory left out of shader writes,
   the 64-bit compare by halves and its test, the counters of why a clamp batch
   ended, and the release build's fault records and profiler.
+- **[eikkapine/jaxe](https://github.com/eikkapine/jaxe)** (GPL-3.0): read
+  whole on 2026-12-01 for why it runs well for many. From it: the list's
+  record of handled table entries and the epoch that a first read leaves alone
+  (written here after its `draw.rs` and `host.rs`), the PC's FSR on either
+  console profile, and three settings of its launcher that were tried.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).

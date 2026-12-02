@@ -438,7 +438,7 @@ fn write(
 /// Names of addresses: our own functions by their names, the rest as
 /// `module+rva`.
 #[derive(Default)]
-struct Names {
+pub(crate) struct Names {
     known: HashMap<usize, String>,
     /// The system's symbol library, asked for at the first write.
     symbols: Option<Option<Symbols>>,
@@ -518,7 +518,7 @@ impl Symbols {
 }
 
 impl Names {
-    fn of(&mut self, address: usize) -> &str {
+    pub(crate) fn of(&mut self, address: usize) -> &str {
         let symbols = self.symbols.get_or_insert_with(Symbols::load);
         self.known.entry(address).or_insert_with(|| {
             symbols.as_ref().and_then(|s| s.name(address)).unwrap_or_else(|| locate(address))

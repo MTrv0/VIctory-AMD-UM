@@ -152,7 +152,9 @@ fn write(
     for (phase, n) in phases {
         writeln!(out, "phase {phase} {n}")?;
     }
-    let mut names: HashMap<u64, String> = HashMap::new();
+    // Our own functions by their names (the system's symbol library, asked
+    // for here, at the end), the rest as `module+rva`.
+    let mut names = crate::trigger::Names::default();
     for (id, t) in threads {
         writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
         if !t.handle.is_null() {
@@ -163,8 +165,7 @@ fn write(
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;
         for f in frames {
-            let name = names.entry(*f).or_insert_with(|| locate(*f as usize));
-            write!(out, "{name};")?;
+            write!(out, "{};", names.of(*f as usize))?;
         }
         writeln!(out)?;
     }

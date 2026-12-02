@@ -1433,6 +1433,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// As `epoch`, but left alone by a texture's first use in the list in
+    /// a read state ([`HostList::write_epoch`], `VICTORY_DRAW_CACHES`).
+    write_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2702,6 +2705,119 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+    }
+}
+
+/// `VICTORY_KEEP_ROOM=1` (off unless set; with `VICTORY_AB` naming it, in
+/// turns): the collections a list fills as it is recorded do not begin
+/// empty in every recording. A list's steps and the three tables beside
+/// them ([`Deferred`]) are handed on, emptied, to the next list taken up
+/// ([`ROOMS`]); a title list's own tables keep their room over its reset
+/// (`crate::draw::State::reset`).
+///
+/// Why: a profile of the eight translating threads (2026-12-01, 329 s
+/// moving, a sample every 10 ms) had 13.5 % of their working time in the
+/// allocator, nearly all of it growing these from nothing: the steps and
+/// the set of refreshed ranges under `defer_refresh` (35 % of it), the
+/// table of tables made afresh (18 %), the steps under `defer_constants`
+/// (14 %), the dynamic slots (8 %). Nothing is done differently with it:
+/// the same steps, in memory asked for once.
+pub(crate) fn keep_room() -> bool {
+    crate::asked_on!("VICTORY_KEEP_ROOM")
+}
+
+/// What a list that was reset leaves for the next one taken up: its steps'
+/// and tables' memory, empty.
+#[derive(Default)]
+struct Room {
+    copies: Vec<Step>,
+    refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+// SAFETY: every collection in it is empty: only their memory moves.
+unsafe impl Send for Room {}
+
+/// The rooms waiting for a list ([`keep_room`]). Lists are recorded a few
+/// dozen at a time and stand idle by the hundred: the room goes round
+/// among those being recorded, and the idle ones hold none.
+static ROOMS: Mutex<Vec<Room>> = Mutex::new(Vec::new());
+
+/// The most rooms kept, and the most elements a kept collection has room
+/// for (a recording that needed more leaves this much: at most a few
+/// hundred KB a room).
+const ROOMS_KEPT: usize = 48;
+const ROOM_MOST: usize = 4096;
+
+/// Since the start: rooms a list took up, rooms left by a reset, of those
+/// let go because [`ROOMS`] was full.
+static ROOM_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line: how the rooms went round.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn rooms_line() {
+    let [taken, left, gone] = [0, 1, 2].map(|i| ROOM_STATS[i].load(Ordering::Relaxed));
+    if taken + left > 0 {
+        let kept = ROOMS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::info!(
+            "lists' steps and tables in memory handed on (VICTORY_KEEP_ROOM=1), since the start: {taken} rooms taken up by a list, {left} left at a reset \
+             ({gone} of them let go, {ROOMS_KEPT} being kept already), {kept} waiting now"
+        );
+    }
+}
+
+impl Room {
+    fn is_none(&self) -> bool {
+        self.copies.capacity() == 0 && self.refreshed.capacity() == 0 && self.gpu_written.capacity() == 0 && self.filled.capacity() == 0
+    }
+}
+
+impl Deferred {
+    /// The list is reset: its steps and tables are emptied (as the reset
+    /// would) and their memory left for the next list ([`ROOMS`]).
+    fn give_room(&mut self) {
+        let mut room = Room {
+            copies: std::mem::take(&mut self.copies),
+            refreshed: std::mem::take(&mut self.refreshed),
+            gpu_written: std::mem::take(&mut self.gpu_written),
+            filled: std::mem::take(&mut self.filled),
+        };
+        room.copies.clear();
+        room.refreshed.clear();
+        room.gpu_written.clear();
+        room.filled.clear();
+        room.copies.shrink_to(ROOM_MOST);
+        room.refreshed.shrink_to(ROOM_MOST);
+        room.gpu_written.shrink_to(ROOM_MOST);
+        room.filled.shrink_to(ROOM_MOST);
+        if room.is_none() {
+            return;
+        }
+        ROOM_STATS[1].fetch_add(1, Ordering::Relaxed);
+        let mut rooms = ROOMS.lock().unwrap_or_else(|e| e.into_inner());
+        if rooms.len() < ROOMS_KEPT {
+            rooms.push(room);
+        } else {
+            drop(rooms);
+            ROOM_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The list is taken up for a recording, empty: a room left by another
+    /// is its own from here on.
+    fn take_room(&mut self) {
+        if !(self.copies.is_empty() && self.refreshed.is_empty() && self.gpu_written.is_empty() && self.filled.is_empty()) {
+            return;
+        }
+        let Some(room) = ROOMS.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+            return;
+        };
+        ROOM_STATS[0].fetch_add(1, Ordering::Relaxed);
+        self.copies = room.copies;
+        self.refreshed = room.refreshed;
+        self.gpu_written = room.gpu_written;
+        self.filled = room.filled;
     }
 }
 
@@ -4830,6 +4946,7 @@ impl Host {
                 coming: Mutex::default(),
                 picks: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -7340,7 +7457,13 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        {
+            let mut deferred = self.deferred();
+            if keep_room() {
+                deferred.give_room();
+            }
+            *deferred = Deferred::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7390,18 +7513,45 @@ impl HostList {
     pub(crate) fn taken_up(&self) {
         self.changed_something();
         self._alive.used();
+        if keep_room() {
+            self.deferred().take_room();
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
-        self.epoch.store(next_epoch(), Ordering::Relaxed);
+        let e = next_epoch();
+        self.epoch.store(e, Ordering::Relaxed);
+        self.write_epoch.store(e, Ordering::Relaxed);
+    }
+
+    /// A texture this list had not used is now in it, in a read state. No
+    /// view a draw of this list brought up to date before depends on that:
+    /// such a view's own texture was in the list already, and stays as it
+    /// was. So only `epoch` moves; with `VICTORY_DRAW_CACHES` off both do,
+    /// as before.
+    fn changed_read_only(&self) {
+        if draw_caches() {
+            self.epoch.store(next_epoch(), Ordering::Relaxed);
+        } else {
+            self.changed_something();
+        }
     }
 
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The epoch that what a draw brought up to date for reading goes by:
+    /// with `VICTORY_DRAW_CACHES` the one that does not move when another
+    /// texture is first read in the list ([`HostList::changed_read_only`]),
+    /// so a pass of draws that only read keeps what it made ready; without,
+    /// [`HostList::epoch`].
+    pub(crate) fn write_epoch(&self) -> u64 {
+        if draw_caches() { self.write_epoch.load(Ordering::Relaxed) } else { self.epoch() }
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -7422,7 +7572,11 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
+                if first_use_only_reads(wanted) {
+                    self.changed_read_only();
+                } else {
+                    self.changed_something();
+                }
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -8650,6 +8804,24 @@ impl HostList {
 }
 
 /// The numbers of [`HostList::epoch`].
+/// `VICTORY_DRAW_CACHES=1` (off unless set; with `VICTORY_AB` naming it, in
+/// turns): what a list's draws brought up to date for reading is kept
+/// while the list only reads ([`HostList::write_epoch`]), and a table entry
+/// a draw handled is not handled again by the list's next draws
+/// (`crate::draw`, `State::table_entry`). After another fork's per-list
+/// caches (README, credits).
+pub(crate) fn draw_caches() -> bool {
+    crate::asked_on!("VICTORY_DRAW_CACHES")
+}
+
+/// Whether a texture first used in a list in host state `wanted` is only
+/// read there: depth read and the two shader-resource states, and nothing
+/// else.
+fn first_use_only_reads(wanted: u32) -> bool {
+    const READ_ONLY: u32 = 0x20 | 0x40 | 0x80;
+    wanted != 0 && wanted & !READ_ONLY == 0
+}
+
 fn next_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -8809,6 +8981,8 @@ fn split_line(frames: f64) {
     );
     aside::log(frames);
     crate::draw::cut_tables_log(frames);
+    crate::draw::draw_caches_log(frames);
+    rooms_line();
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
@@ -11198,6 +11372,60 @@ impl Meter {
                     }
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::{Deferred, ROOM_MOST, Room, Step};
+
+    /// What a reset list leaves is empty and has its memory; a list that
+    /// takes it up has room without asking; a list with something in it
+    /// takes none; a huge recording leaves no more than the most kept.
+    #[test]
+    fn a_reset_lists_room_is_empty_and_goes_to_the_next_list() {
+        let mut first = Deferred::default();
+        for i in 0..3 * ROOM_MOST {
+            first.copies.push(Step::Copy(i, i, 1));
+            first.refreshed.insert((i, i, 1));
+        }
+        first.filled.insert((1, 2), 3);
+        first.give_room();
+        assert!(first.copies.is_empty() && first.copies.capacity() == 0 && first.refreshed.capacity() == 0);
+        // (Other tests leave the pool alone: the switch is off in them.)
+        let mut busy = Deferred::default();
+        busy.copies.push(Step::Copy(1, 2, 3));
+        busy.take_room();
+        assert_eq!(busy.copies.len(), 1);
+        let mut next = Deferred::default();
+        next.take_room();
+        assert!(next.copies.is_empty() && next.refreshed.is_empty() && next.filled.is_empty());
+        assert!(next.copies.capacity() >= ROOM_MOST && next.copies.capacity() < 3 * ROOM_MOST, "{}", next.copies.capacity());
+        assert!(next.refreshed.capacity() >= ROOM_MOST && next.filled.capacity() >= 1);
+        // A list that recorded nothing leaves nothing.
+        let mut none = Deferred::default();
+        none.give_room();
+        assert!(Room::default().is_none());
+        let mut after = Deferred::default();
+        after.take_room();
+        assert_eq!(after.copies.capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod draw_caches_tests {
+    /// Only the read states leave what a list's draws made ready alone.
+    #[test]
+    fn a_first_use_only_reads_in_the_read_states() {
+        use super::first_use_only_reads;
+        for reads in [0x20, 0x40, 0x80, 0xc0, 0x20 | 0xc0] {
+            assert!(first_use_only_reads(reads), "{reads:#x}");
+        }
+        // Common (0), a target, unordered access, depth write, a copy's
+        // sides, and a read state with one of them.
+        for other in [0, 0x4, 0x8, 0x10, 0x400, 0x800, 0x40 | 0x8, 0x20 | 0x10] {
+            assert!(!first_use_only_reads(other), "{other:#x}");
+        }
     }
 }
 

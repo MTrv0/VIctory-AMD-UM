@@ -810,9 +810,171 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// What a list keeps of a shader-resource record its draws handled
+/// (`VICTORY_DRAW_CACHES`, [`State::table_entry`]): by what stays the same
+/// while the record needs nothing done again.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct SrvKey {
+    /// The record's words (never all zero for a view: its tag).
+    words: [u32; 3],
+    /// The depth target the draw only tests ([`TESTED_DEPTH`]): a view of
+    /// it is brought to another state.
+    tested: usize,
+    /// The list's [`HostList::write_epoch`]: no two lists have the same,
+    /// and it moves when something the view's readiness goes by changes.
+    epoch: u64,
+    /// [`crate::descriptor::retired`]: the words name the same live view.
+    retired: u64,
+}
+
+/// What [`readable`] did for a record, to be done over without it: it
+/// read the tested depth target; the view is a placed one at address 0
+/// ([`ZERO_READ`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct SrvDid {
+    depth: bool,
+    zero: bool,
+}
+
+impl SrvDid {
+    /// What [`readable`] leaves for the draw that asked, set as it would be.
+    fn again(self) {
+        if self.depth {
+            let (tested, _) = TESTED_DEPTH.get();
+            TESTED_DEPTH.set((tested, true));
+        }
+        if self.zero {
+            ZERO_READ.set(true);
+        }
+    }
+}
+
+/// The records a list's draws read through tables and brought up to date
+/// (`VICTORY_DRAW_CACHES`): two tables of 256 places, each place the last
+/// record that fell there. `direct`: the records at their title slot (the
+/// slot's descriptor made and marked a table's in that frame); `ready`:
+/// the records wherever they lie (what they show brought up to date).
+struct SrvCaches {
+    direct: [(u64, u64, SrvKey, SrvDid); 256],
+    ready: [(SrvKey, SrvDid); 256],
+}
+
+impl SrvCaches {
+    fn new() -> Box<Self> {
+        Box::new(Self { direct: [(0, 0, SrvKey::default(), SrvDid::default()); 256], ready: [(SrvKey::default(), SrvDid::default()); 256] })
+    }
+
+    fn direct_place(handle: u64, words: [u32; 3]) -> usize {
+        (((handle >> 5) ^ u64::from(words[1]) ^ (u64::from(words[2]) << 1)) & 255) as usize
+    }
+
+    fn ready_place(words: [u32; 3]) -> usize {
+        ((words[1] ^ words[2].rotate_left(7)) & 255) as usize
+    }
+
+    /// What was done for the record at title slot `handle` in `frame`, if
+    /// nothing it goes by has changed.
+    fn direct(&self, handle: u64, frame: u64, key: SrvKey) -> Option<SrvDid> {
+        let (h, f, k, did) = self.direct[Self::direct_place(handle, key.words)];
+        (h == handle && f == frame && k == key).then_some(did)
+    }
+
+    fn note_direct(&mut self, handle: u64, frame: u64, key: SrvKey, did: SrvDid) {
+        self.direct[Self::direct_place(handle, key.words)] = (handle, frame, key, did);
+    }
+
+    /// What bringing the record's view up to date did, if nothing it goes
+    /// by has changed.
+    fn ready(&self, key: SrvKey) -> Option<SrvDid> {
+        let (k, did) = self.ready[Self::ready_place(key.words)];
+        (k == key).then_some(did)
+    }
+
+    fn note_ready(&mut self, key: SrvKey, did: SrvDid) {
+        self.ready[Self::ready_place(key.words)] = (key, did);
+    }
+}
+
+/// Since the last frame-rate line, with `VICTORY_DRAW_CACHES`: table
+/// entries a draw left alone as handled at their slot, entries whose view
+/// was known brought up to date, and entries handled in full.
+static SRV_CACHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line: what the lists' records of handled table
+/// entries saved.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn draw_caches_log(frames: f64) {
+    let [direct, ready, full] = [0, 1, 2].map(|i| SRV_CACHED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if direct + ready + full > 0.0 {
+        tracing::info!(
+            "shader-resource table entries per frame with the lists' records of them (VICTORY_DRAW_CACHES=1): {direct:.0} left alone as handled \
+             at their slot by an earlier draw of the list, {ready:.0} more whose view was brought up to date by one, {full:.0} handled in full"
+        );
+    }
+}
+
+#[cfg(test)]
+mod srv_caches_tests {
+    use super::{SrvCaches, SrvDid, SrvKey};
+
+    fn key(words: [u32; 3], tested: usize, epoch: u64, retired: u64) -> SrvKey {
+        SrvKey { words, tested, epoch, retired }
+    }
+
+    /// A record handled is found again only while everything it goes by is
+    /// the same: its words, the tested depth target, the list's epoch, the
+    /// count of views gone stale; at its slot, also the slot and the frame.
+    #[test]
+    fn a_record_is_found_again_only_while_nothing_it_goes_by_changed() {
+        let mut c = SrvCaches::new();
+        let words = [7, 41, 3];
+        let k = key(words, 0x1000, 9, 2);
+        let did = SrvDid { depth: true, zero: false };
+        assert_eq!(c.ready(k), None);
+        assert_eq!(c.direct(0x4000, 5, k), None);
+        c.note_ready(k, did);
+        c.note_direct(0x4000, 5, k, did);
+        assert_eq!(c.ready(k), Some(did));
+        assert_eq!(c.direct(0x4000, 5, k), Some(did));
+        for other in [key([7, 41, 4], 0x1000, 9, 2), key(words, 0, 9, 2), key(words, 0x1000, 10, 2), key(words, 0x1000, 9, 3)] {
+            assert_eq!(c.ready(other), None, "{other:?}");
+            assert_eq!(c.direct(0x4000, 5, other), None, "{other:?}");
+        }
+        // Another slot holding the same record, and the next frame.
+        assert_eq!(c.direct(0x4020, 5, k), None);
+        assert_eq!(c.direct(0x4000, 6, k), None);
+    }
+
+    /// Nothing is found in tables never written: a record's tag is never 0,
+    /// and an empty place holds words of zeros.
+    #[test]
+    fn an_empty_place_matches_no_record() {
+        let c = SrvCaches::new();
+        assert_eq!(c.ready(SrvKey::default()), Some(SrvDid::default()), "the empty key is not a record's");
+        assert_eq!(c.ready(key([crate::descriptor::VIEW_TAG, 0, 1], 0, 0, 0)), None);
+        assert_eq!(c.direct(0, 0, key([crate::descriptor::VIEW_TAG, 0, 1], 0, 0, 0)), None);
+    }
+
+    /// A record that falls on another's place takes it: the older one is
+    /// handled in full again, never taken for the newer.
+    #[test]
+    fn the_last_record_at_a_place_holds_it() {
+        let mut c = SrvCaches::new();
+        let (a, b) = (key([7, 1, 1], 0, 4, 0), key([7, 257, 1], 0, 4, 0));
+        assert_eq!(SrvCaches::ready_place(a.words), SrvCaches::ready_place(b.words));
+        c.note_ready(a, SrvDid { depth: false, zero: true });
+        c.note_ready(b, SrvDid::default());
+        assert_eq!(c.ready(a), None);
+        assert_eq!(c.ready(b), Some(SrvDid::default()));
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// The shader-resource records this list's draws handled
+    /// (`VICTORY_DRAW_CACHES`; none until the first).
+    srv_caches: Option<Box<SrvCaches>>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -877,6 +1039,9 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// How many runs of dynamic slots this recording took in all (for the
+    /// next one's room, `VICTORY_KEEP_ROOM`).
+    dynamic_runs: usize,
     /// With `VICTORY_DYNAMIC_SLAB`: the run of dynamic slots tables of this
     /// list are cut from (title heap, host heap id, the next slot, slots
     /// left). The run is in `dynamic` whole; this is only where the next
@@ -910,7 +1075,78 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        let slots = self.dynamic_runs;
         self.let_go_tables();
+        if crate::host::keep_room() {
+            self.give_room(slots);
+        }
+    }
+}
+
+/// What a recording's state leaves for the next one begun
+/// (`VICTORY_KEEP_ROOM`, `crate::host::keep_room`): its tables' memory,
+/// empty, and how many runs of dynamic slots it took. A title list's state
+/// goes with its submission (`crate::list::detach_parts`) and the list
+/// begins the next recording with a new one, so the room goes round by
+/// [`STATE_ROOMS`], not with the list.
+#[derive(Default)]
+struct StateRoom {
+    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    /// (Its entries are another list's: none can be found again, a list's
+    /// epoch being no other's.)
+    srv_caches: Option<Box<SrvCaches>>,
+    slots: usize,
+}
+
+// SAFETY: its tables are empty and the records are plain numbers: only
+// memory moves.
+unsafe impl Send for StateRoom {}
+
+static STATE_ROOMS: std::sync::Mutex<Vec<StateRoom>> = std::sync::Mutex::new(Vec::new());
+
+/// The most rooms kept, and the most entries a kept table has room for.
+const STATE_ROOMS_KEPT: usize = 48;
+const STATE_ROOM_MOST: usize = 4096;
+
+impl State {
+    /// The state goes: its tables' memory is left for the next recording.
+    /// `slots`: the runs of dynamic slots it held.
+    fn give_room(&mut self, slots: usize) {
+        let mut room = StateRoom {
+            fresh_tables: std::mem::take(&mut self.fresh_tables),
+            root_srv_slots: std::mem::take(&mut self.root_srv_slots),
+            root_uav_slots: std::mem::take(&mut self.root_uav_slots),
+            srv_caches: self.srv_caches.take(),
+            slots: slots.min(STATE_ROOM_MOST),
+        };
+        room.fresh_tables.clear();
+        room.root_srv_slots.clear();
+        room.root_uav_slots.clear();
+        room.fresh_tables.shrink_to(STATE_ROOM_MOST);
+        room.root_srv_slots.shrink_to(STATE_ROOM_MOST);
+        room.root_uav_slots.shrink_to(STATE_ROOM_MOST);
+        if room.fresh_tables.capacity() == 0 && room.root_srv_slots.capacity() == 0 && room.root_uav_slots.capacity() == 0 && room.srv_caches.is_none() {
+            return;
+        }
+        let mut rooms = STATE_ROOMS.lock().unwrap_or_else(|e| e.into_inner());
+        if rooms.len() < STATE_ROOMS_KEPT {
+            rooms.push(room);
+        }
+    }
+
+    /// A recording begins with this state, new: a room left by another is
+    /// its own from here on.
+    fn take_room(&mut self) {
+        let Some(room) = STATE_ROOMS.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+            return;
+        };
+        self.fresh_tables = room.fresh_tables;
+        self.root_srv_slots = room.root_srv_slots;
+        self.root_uav_slots = room.root_uav_slots;
+        self.srv_caches = room.srv_caches;
+        self.dynamic.reserve(room.slots);
     }
 }
 
@@ -968,12 +1204,14 @@ impl State {
                 && let Some(base) = host.dynamic(slab)
             {
                 self.dynamic.push((heap, id, base, slab));
+                self.dynamic_runs += 1;
                 self.dynamic_slab = Some((heap, id, base + n, slab - n));
                 return Some(base);
             }
         }
         let first = host.dynamic(n)?;
         self.dynamic.push((heap, host.id(), first, n));
+        self.dynamic_runs += 1;
         Some(first)
     }
 
@@ -1793,6 +2031,9 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
         self.pipeline = pipeline as usize;
+        if crate::host::keep_room() {
+            self.take_room();
+        }
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -5173,7 +5414,33 @@ impl State {
 
     /// `written`: whether the shader can write through the entry
     /// ([`TableGroup::written`]).
-    fn table_entry(&self, list: &HostList, u: &UsedResource, written: bool, compute: bool) {
+    /// [`readable`] for the shader-resource view of record `words`, unless
+    /// this list's draws did it already and nothing it goes by has changed
+    /// since (`VICTORY_DRAW_CACHES`): then only what it left for the draw
+    /// is set again (the tested depth read, [`ZERO_READ`]). `view` is asked
+    /// for only when the work is to be done; `None`: no view there.
+    fn srv_readable(&mut self, list: &HostList, words: [u32; 3], view: impl FnOnce() -> Option<View>) -> Option<SrvDid> {
+        let tested = TESTED_DEPTH.get();
+        let key = SrvKey { words, tested: tested.0, epoch: list.write_epoch(), retired: crate::descriptor::retired() };
+        if let Some(did) = self.srv_caches.as_ref().and_then(|c| c.ready(key)) {
+            SRV_CACHED[1].fetch_add(1, Ordering::Relaxed);
+            did.again();
+            return Some(did);
+        }
+        let view = view()?;
+        TESTED_DEPTH.set((tested.0, false));
+        readable(list, ResourceType::Srv, &view, false);
+        let did = SrvDid { depth: TESTED_DEPTH.get().1, zero: crate::descriptor::host::zero_placed(&view) };
+        TESTED_DEPTH.set(tested);
+        did.again();
+        SRV_CACHED[2].fetch_add(1, Ordering::Relaxed);
+        // (The epoch as it is now: what this changed itself it need not do again.)
+        let key = SrvKey { epoch: list.write_epoch(), ..key };
+        self.srv_caches.get_or_insert_with(SrvCaches::new).note_ready(key, did);
+        Some(did)
+    }
+
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, written: bool, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -5184,6 +5451,42 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // A record this list's draws handled at this slot, in this frame,
+        // with nothing changed that it goes by: the slot's descriptor is
+        // made from it still, what it shows is up to date, and the slot is
+        // marked a table's (`VICTORY_DRAW_CACHES`; a shader resource's
+        // readiness does not go by `written`, nor by whether the shader
+        // stores).
+        if u.kind == ResourceType::Srv
+            && crate::host::draw_caches()
+            && let Some(words) = crate::descriptor::record_at(handle)
+        {
+            let frame = crate::frame::current();
+            let key = SrvKey { words, tested: TESTED_DEPTH.get().0, epoch: list.write_epoch(), retired: crate::descriptor::retired() };
+            if let Some(did) = self.srv_caches.as_ref().and_then(|c| c.direct(handle, frame, key))
+                && host.is_quick_made(index, words)
+            {
+                SRV_CACHED[0].fetch_add(1, Ordering::Relaxed);
+                did.again();
+                return;
+            }
+            let Some(view) = host.mirror(index, handle, true) else {
+                return;
+            };
+            let texture = crate::descriptor::host::is_texture_view(&view);
+            let Some(did) = self.srv_readable(list, words, || Some(view)) else {
+                return;
+            };
+            // Up to date by this draw: not the texture pass's to make.
+            if texture {
+                host.texture_slot_tabled(index, true);
+            } else {
+                host.slot_tabled(index);
+            }
+            let key = SrvKey { epoch: list.write_epoch(), ..key };
+            self.srv_caches.get_or_insert_with(SrvCaches::new).note_direct(handle, frame, key, did);
+            return;
+        }
         // A table that does not begin on a descriptor: the shader's heap
         // index ((the table's offset + the place) / 32, `user_value`) of a
         // place in the entry's descriptor need not be the entry's, so what
@@ -5397,7 +5700,7 @@ impl State {
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
-                    && known.epoch == list.epoch()
+                    && known.epoch == list.write_epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -5408,8 +5711,18 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let caches = crate::host::draw_caches();
                 for (u, &written) in entries.iter().zip(&group.written).filter(|(u, _)| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    // (A shader resource this list brought up to date
+                    // already, wherever its record lies: `VICTORY_DRAW_CACHES`.)
+                    if caches
+                        && u.kind == ResourceType::Srv
+                        && let Some(words) = crate::descriptor::record_at(handle)
+                    {
+                        self.srv_readable(list, words, || crate::descriptor::view(handle));
+                        continue;
+                    }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view, written);
                         if crate::descriptor::host::zero_placed(&view) {
@@ -5436,7 +5749,7 @@ impl State {
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
-                    let epoch = list.epoch();
+                    let epoch = list.write_epoch();
                     if known.epoch != epoch {
                         known.epoch = epoch;
                         known.ready.clear();
@@ -5497,7 +5810,7 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                        if kind == ResourceType::Srv && listed.ready.0 == list.write_epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
@@ -5510,7 +5823,7 @@ impl State {
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
-                                listed.ready = (list.epoch(), tested.0, depth);
+                                listed.ready = (list.write_epoch(), tested.0, depth);
                             }
                         }
                     }

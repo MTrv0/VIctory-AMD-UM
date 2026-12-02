@@ -5,6 +5,10 @@
 #               them since 2026-11-30: a tester saw stale reflections and trailing textures with them
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -SeriesS      the Series S profile (1080p output, less memory asked for); not run on the PC this fork is measured on
+# -FsrPC        the PC's FidelityFX 4.1.2 takes the title's own upscaling at the title's own sizes (for
+#               -SeriesS: 1280x720 brought to 1920x1080; without it that profile's picture was wrong).
+#               A LOWER PICTURE than the default (a quarter of the pixels drawn, the Series S detail
+#               levels), for the frame rate: off unless given. Not with -Fsr4K or -FrameGen.
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (native, ultra, quality, balanced or performance)
 # -FrameGen     AMD FidelityFX frame generation on the host's upscaled frames (FSR 4K quality
 #               unless -Fsr4K names another, and without VICTORY_THIN)
@@ -29,6 +33,7 @@ param(
     [switch]$Fast,
     [switch]$RayTracing,
     [switch]$SeriesS,
+    [switch]$FsrPC,
     [ValidateSet('native', 'ultra', 'quality', 'balanced', 'performance')][string]$Fsr4K,
     [switch]$FrameGen,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -144,6 +149,20 @@ if ($Safe) {
     # cost is not measured. Streams farther than 1 MiB past the line are still cut: if a vehicle
     # is wrong again, try '2560' (more commit) before anything else. To go back: '256'.
     $settings.VICTORY_ROOT_REACH_KB = '1024'
+    # Three shortcuts in how a batch of the title's drawing commands is gone through (2026-12-01,
+    # each on and off in turns within a run, standing in one street at 8,000-9,000 draws):
+    # - The lists and tables a batch fills are handed on, emptied, from the batch before, and two
+    #   of a submission's lists are sized once: a profile had 13.5 % of the translating threads'
+    #   working time and 14 % of the submitting thread's in the allocator, growing them from
+    #   nothing every time. About 1 ms a frame each (give or take 0.6). Nothing is done
+    #   differently with them: only where the memory comes from.
+    # - A batch keeps which shader-resource table entries its draws handled and leaves them alone
+    #   for its next draws (three in four of them), and what it made ready for reading stays so
+    #   when another texture is first read in it: the median 1.8 ms lower standing in five pairs of
+    #   five, nothing that shows while moving; the picture clean in that run. If a texture is ever
+    #   stale, black or missing where it was not, take this one out first.
+    # To go back: -More @{VICTORY_KEEP_ROOM='0'; VICTORY_PRESIZE='0'; VICTORY_DRAW_CACHES='0'}
+    $settings.VICTORY_KEEP_ROOM = '1'; $settings.VICTORY_PRESIZE = '1'; $settings.VICTORY_DRAW_CACHES = '1'
     # The threads a frame goes through one priority step higher: the submitting thread at
     # "highest", the threads that land, send, settle and translate lists above normal. Measured
     # 2026-11-29 (run cpu1, 51 pairs of 20 s phases, standing in a live street, 4,900 draws):
@@ -177,6 +196,10 @@ if (-not $RayTracing -and -not $Safe) { $settings.VICTORY_BVH_MISS = '1' }
 # The host's FSR (and frame generation, which takes its depth and motion from it) is made for the
 # Series X profile's 3840x2160 mode only: the layer ends the start with "FSR 4K requires Series X mode".
 if ($SeriesS -and ($Fsr4K -or $FrameGen)) { Write-Host "-SeriesS does not go with -Fsr4K or -FrameGen: the host's FSR is for the Series X profile only."; exit 1 }
+# The PC's FSR in place of the title's own, with nothing of the title swapped (the title's sizes
+# stay): what another fork starts its Series S profile with. -Fsr4K loads the same upscaler itself.
+if ($FsrPC -and ($Fsr4K -or $FrameGen)) { Write-Host "-FsrPC does not go with -Fsr4K or -FrameGen: those load the PC's FSR with the 4K mode themselves."; exit 1 }
+if ($FsrPC) { $settings.VICTORY_FSR_PC = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_AMBIENT_RT = '0.7,1.5' }
 # With the builder on, every second frame waited 40-49 ms for one small fill of upload memory
 # until the card had landed everything (run "portrt", 2026-11-28, A/B standing at 5,000 draws:

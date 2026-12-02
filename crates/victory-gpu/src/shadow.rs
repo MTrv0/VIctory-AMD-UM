@@ -6189,6 +6189,7 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        crate::port::census(key.0, len as u64, false);
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -6584,6 +6585,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
             map.insert((start, len), shadow.clone());
             return Some(shadow);
         }
+        crate::port::census(start, len, true);
         // Or the part of it around the ask that can be.
         if crate::inplace::parts() {
             if let Some(shadow) = part(&map) {
